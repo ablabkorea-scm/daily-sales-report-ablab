@@ -49,6 +49,7 @@ const json = (data: unknown, status = 200) => new Response(JSON.stringify(data),
 
 const SALES_EDGE_TTL_SECONDS = 60 * 60 * 24;
 const SALES_R2_PREFIX = "sales-cache/v1";
+const STORE_HISTORY_R2_PREFIX = "store-history-cache/v1";
 
 function salesR2Key(baseMonth: string, requestedPeriod: string) {
   return `${SALES_R2_PREFIX}/${baseMonth}/${requestedPeriod || "all"}.json`;
@@ -56,6 +57,26 @@ function salesR2Key(baseMonth: string, requestedPeriod: string) {
 
 function salesCacheTag(baseMonth: string) {
   return `sales-${baseMonth}`;
+}
+
+function storeHistoryR2Key(baseMonth: string) {
+  return `${STORE_HISTORY_R2_PREFIX}/${baseMonth}.json`;
+}
+
+function storeHistoryCacheTag(baseMonth: string) {
+  return `store-history-${baseMonth}`;
+}
+
+function cachedStoreHistoryResponse(body: string, source: "R2" | "D1", baseMonth: string) {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${SALES_EDGE_TTL_SECONDS}`,
+      "Cache-Tag": storeHistoryCacheTag(baseMonth),
+      "X-ABL-History-Cache": source,
+    },
+  });
 }
 
 function cachedSalesResponse(body: string, source: "R2" | "D1", baseMonth: string) {
@@ -82,6 +103,47 @@ async function deleteR2SalesMonth(env: Env, baseMonth: string) {
     }
     cursor = listed.truncated ? listed.cursor : undefined;
   } while (cursor);
+}
+
+async function deleteDependentStoreHistoryCaches(env: Env, changedBaseMonth: string) {
+  const [yearText, monthText] = changedBaseMonth.split("-");
+  const monthNumber = Number(monthText);
+  if (!/^\d{4}$/.test(yearText) || monthNumber < 1 || monthNumber > 12) return [];
+
+  // A history request for YYYY-MM reads Jan 1 through the first day of YYYY-MM.
+  // Therefore, changing YYYY-MM affects only later months in the same year.
+  const affected: string[] = [];
+  for (let month = monthNumber + 1; month <= 12; month += 1) {
+    const baseMonth = `${yearText}-${String(month).padStart(2, "0")}`;
+    affected.push(baseMonth);
+  }
+
+  if (affected.length) {
+    await env.CACHE.delete(affected.map((baseMonth) => storeHistoryR2Key(baseMonth)));
+  }
+  return affected;
+}
+
+async function invalidateStoreHistoryCaches(
+  env: Env,
+  ctx: ExecutionContext,
+  changedBaseMonth: string,
+) {
+  const affected = await deleteDependentStoreHistoryCaches(env, changedBaseMonth);
+  const workersCache = ctx.cache;
+  if (!workersCache || !affected.length) {
+    return { r2: true, edge: !affected.length, affected };
+  }
+
+  const purgeResult = await workersCache.purge({
+    tags: affected.map((baseMonth) => storeHistoryCacheTag(baseMonth)),
+  });
+
+  if (!purgeResult.success) {
+    console.error("Store history cache purge failed", purgeResult.errors);
+  }
+
+  return { r2: true, edge: purgeResult.success, affected };
 }
 
 async function invalidateSalesCaches(
@@ -127,6 +189,10 @@ function ensureSalesIndexes(env: Env) {
       env.DB.prepare(
         `CREATE INDEX IF NOT EXISTS idx_sales_records_month_period_batch_date
            ON sales_records (base_month, period_type, batch_id, sales_date, id)`,
+      ),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_sales_records_month_period_date_id_batch
+           ON sales_records (base_month, period_type, sales_date, id, batch_id)`,
       ),
       env.DB.prepare(
         `CREATE INDEX IF NOT EXISTS idx_sales_records_history
@@ -278,13 +344,24 @@ async function getPriorYearStoreHistory(url: URL, env: Env) {
   const rangeStart = `${yearText}-01-01`;
   const rangeEnd = `${baseMonth}-01`;
   if (monthNumber === 1) {
-    return json({
+    const body = JSON.stringify({
       available: true,
       baseMonth,
       rangeStart,
       rangeEnd,
       stores: [],
     });
+    return cachedStoreHistoryResponse(body, "D1", baseMonth);
+  }
+
+  // This result is stable unless a prior month in the same year is corrected.
+  // Cache it in R2 so repeated dashboard/page loads do not re-run the expensive
+  // MIN(sales_date) + GROUP BY query against D1.
+  const r2Key = storeHistoryR2Key(baseMonth);
+  const r2Hit = await env.CACHE.get(r2Key);
+  if (r2Hit) {
+    const body = await r2Hit.text();
+    return cachedStoreHistoryResponse(body, "R2", baseMonth);
   }
 
   const result = await env.DB.prepare(
@@ -300,13 +377,25 @@ async function getPriorYearStoreHistory(url: URL, env: Env) {
       GROUP BY r.customer_code`,
   ).bind(rangeStart, rangeEnd).all();
 
-  return json({
+  const body = JSON.stringify({
     available: true,
     baseMonth,
     rangeStart,
     rangeEnd,
     stores: result.results || [],
   });
+
+  await env.CACHE.put(r2Key, body, {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    customMetadata: {
+      baseMonth,
+      rangeStart,
+      rangeEnd,
+      createdAt: new Date().toISOString(),
+    },
+  });
+
+  return cachedStoreHistoryResponse(body, "D1", baseMonth);
 }
 
 async function replaceSales(request: Request, env: Env, ctx: ExecutionContext) {
@@ -380,6 +469,9 @@ async function replaceSales(request: Request, env: Env, ctx: ExecutionContext) {
     }
     await env.DB.batch(finalStatements);
     const cacheInvalidation = await invalidateSalesCaches(env, ctx, payload.refMonth);
+    const historyCacheInvalidation = payload.period === "current"
+      ? await invalidateStoreHistoryCaches(env, ctx, payload.refMonth)
+      : { r2: true, edge: true, affected: [] as string[] };
     return json({
       ok: true,
       batchId: newBatchId,
@@ -388,6 +480,8 @@ async function replaceSales(request: Request, env: Env, ctx: ExecutionContext) {
       cacheInvalidated: cacheInvalidation.r2 && cacheInvalidation.edge,
       r2CacheInvalidated: cacheInvalidation.r2,
       edgeCacheInvalidated: cacheInvalidation.edge,
+      historyCacheInvalidated: historyCacheInvalidation.r2 && historyCacheInvalidation.edge,
+      historyCacheAffectedMonths: historyCacheInvalidation.affected,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -408,12 +502,15 @@ async function deleteSalesDate(request: Request, env: Env, ctx: ExecutionContext
   }
   if (statements.length) await env.DB.batch(statements);
   const cacheInvalidation = await invalidateSalesCaches(env, ctx, payload.refMonth);
+  const historyCacheInvalidation = await invalidateStoreHistoryCaches(env, ctx, payload.refMonth);
   return json({
     ok: true,
     deletedDate: payload.saleDate,
     cacheInvalidated: cacheInvalidation.r2 && cacheInvalidation.edge,
     r2CacheInvalidated: cacheInvalidation.r2,
     edgeCacheInvalidated: cacheInvalidation.edge,
+    historyCacheInvalidated: historyCacheInvalidation.r2 && historyCacheInvalidation.edge,
+    historyCacheAffectedMonths: historyCacheInvalidation.affected,
   });
 }
 

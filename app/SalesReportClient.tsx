@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "xlsx";
+import { createPortal } from "react-dom";
 
 type Channel = string;
 type Manager = string;
@@ -14,7 +15,7 @@ type ManagerConfig = {
 type StoreType = string;
 type PeriodType = "current" | "prevMonth" | "prevYear";
 type SalesView = "거래처별" | "브랜드별" | "담당자별" | "채널별";
-type MonthStartTab = "신규 거래처 EST" | "거래처 리스트" | "기준정보" | "업로드 관리" | "이익금액 검증표";
+type MonthStartTab = "신규 거래처 EST" | "거래처 리스트" | "기준정보" | "업로드 관리" | "영업일 설정" | "이익금액 검증표" | "매출 정합성 검사";
 type DrillPeriod = "prevYear" | "prevMonth" | "current" | "currentFullMonth";
 type SalesStatusSortKey =
   | "label"
@@ -69,12 +70,53 @@ type EcountSyncState = {
 const ECOUNT_SYNC_STATE_KEY = "ecount_sync_state_v1";
 const PUSH_OPT_OUT_KEY = "ablab_push_opt_out_v1";
 
+// 2026 Sales Challenge: 8~12월 신규 매장 50개 목표
+const SALES_CHALLENGE_START = "2026-08-01";
+const SALES_CHALLENGE_END = "2026-12-31";
+const SALES_CHALLENGE_HISTORY_BASE_MONTH = "2026-12";
+const SALES_CHALLENGE_TARGET = 50;
+const SALES_CHALLENGE_EXCLUSIONS_KEY = "ablab_sales_challenge_exclusions_v1";
+const SALES_CHALLENGE_MANUAL_KEY = "ablab_sales_challenge_manual_v1";
+
+type SalesChallengeManualStore = {
+  key: string;
+  storeCode: string;
+  storeName: string;
+  addedAt: string;
+};
+
+type SalesChallengeExclusion = {
+  key: string;
+  storeCode: string;
+  storeName: string;
+  excludedAt: string;
+};
+
+type SalesChallengeDetailRow = {
+  key: string;
+  storeCode: string;
+  storeName: string;
+  manager: string;
+  firstSaleDate: string;
+  salesAmount: number;
+  initialSalesAmount?: number;
+  manual?: boolean;
+};
+
 function urlBase64ToUint8Array(value: string) {
   const padding = "=".repeat((4 - (value.length % 4)) % 4);
   const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
   const raw = window.atob(base64);
   return Uint8Array.from(Array.from(raw).map((character) => character.charCodeAt(0)));
 }
+
+type StoreHistoryEntry = {
+  id: string;
+  createdAt: string;
+  category: "일시중단" | "휴업" | "폐업확인중" | "재거래예정" | "담당자변경" | "기타";
+  content: string;
+  author?: string;
+};
 
 type Store = {
   code: string;
@@ -83,7 +125,11 @@ type Store = {
   manager: Manager;
   storeType: StoreType;
   brand: string;
-  status: "거래중" | "거래중단" | "거래종료";
+  status: "거래중" | "거래종료" | "기타";
+  history?: StoreHistoryEntry[];
+  memo?: string;
+  comparisonResultOverride?: "기타";
+  comparisonNote?: string;
 };
 
 type StoreCodeMapping = {
@@ -202,6 +248,7 @@ type ItemCostRecord = {
 type TimeConfig = {
   month: string;
   holidays: string[];
+  dayWeights?: Record<string, 0 | 0.5>;
 };
 
 type EstManagerUnlock = {
@@ -323,10 +370,9 @@ const MANAGERS: Manager[] = ["SY", "KT", "SW", "NH", "Bomi", "BM", "bomi"];
 const INITIAL_MANAGER_CONFIGS: ManagerConfig[] = [
   { name: "SY", active: true, order: 1, canTarget: true },
   { name: "KT", active: true, order: 2, canTarget: false },
-  { name: "NH", active: true, order: 3, canTarget: false },
-  { name: "SW", active: false, order: 4, canTarget: false },
-  { name: "BOMI", active: false, order: 5, canTarget: false },
-  { name: "BM", active: false, order: 6, canTarget: false },
+  { name: "SH", active: true, order: 3, canTarget: false },
+  { name: "NH", active: true, order: 4, canTarget: false },
+  { name: "SCM", active: true, order: 5, canTarget: false },
 ];
 const SALES_VIEWS: SalesView[] = ["거래처별", "브랜드별", "담당자별"];
 const MONTH_TABS: MonthStartTab[] = [
@@ -334,7 +380,9 @@ const MONTH_TABS: MonthStartTab[] = [
   "거래처 리스트",
   "기준정보",
   "업로드 관리",
+  "영업일 설정",
   "이익금액 검증표",
+  "매출 정합성 검사",
 ];
 
 const initialStores: Store[] = [
@@ -3601,6 +3649,14 @@ function norm(v: unknown) {
   return String(v ?? "").trim();
 }
 
+const SCM_MANAGER_CODES = new Set(["BM", "YJ", "SJ"]);
+
+function normalizeManagerCode(value: unknown) {
+  const manager = norm(value).replace(/\s+/g, "").toUpperCase();
+  if (!manager) return "";
+  return SCM_MANAGER_CODES.has(manager) ? "SCM" : manager;
+}
+
 function displayBrand(v: unknown) {
   const brand = norm(v);
   return !brand || brand === "미지정" ? "당월 신규 거래처" : brand;
@@ -3618,12 +3674,14 @@ function normalizeStatus(v: unknown): Store["status"] {
     lower === "closed"
   ) return "거래종료";
   if (
+    t === "기타" ||
     t === "중단" ||
     t === "거래중단" ||
+    t === "거래중지" ||
     t === "일시중단" ||
     lower === "paused" ||
     lower === "suspended"
-  ) return "거래중단";
+  ) return "기타";
   return "거래중";
 }
 
@@ -3667,7 +3725,8 @@ function monthText(v: unknown) {
   return t;
 }
 
-function dayWeight(date: string, holidays: string[]) {
+function dayWeight(date: string, holidays: string[], dayWeights?: Record<string, 0 | 0.5>) {
+  if (dayWeights && Object.prototype.hasOwnProperty.call(dayWeights, date)) return dayWeights[date];
   const { y, m, d } = parseYmd(date);
   const day = new Date(y, m - 1, d).getDay();
   const isHoliday = holidays.includes(date);
@@ -3679,6 +3738,7 @@ function dayWeight(date: string, holidays: string[]) {
 function getTimeGone(month: string, date: string, timeConfigs: TimeConfig[]) {
   const config = timeConfigs.find((c) => c.month === month);
   const holidays = config?.holidays || [];
+  const dayWeights = config?.dayWeights || {};
   const start = monthStart(month);
   const end = monthEnd(month);
   let totalDays = 0;
@@ -3689,7 +3749,7 @@ function getTimeGone(month: string, date: string, timeConfigs: TimeConfig[]) {
     d <= end && guard < 40;
     d = addDays(d, 1), guard += 1
   ) {
-    const w = dayWeight(d, holidays);
+    const w = dayWeight(d, holidays, dayWeights);
     totalDays += w;
     if (d <= date) progressedDays += w;
   }
@@ -3699,8 +3759,16 @@ function getTimeGone(month: string, date: string, timeConfigs: TimeConfig[]) {
   return { totalDays, progressedDays, remainingDays, timeGoneRate };
 }
 
+const storeMapCache = new WeakMap<Store[], Map<string, Store>>();
+
 function storeMap(stores: Store[]) {
-  return new Map(stores.map((s) => [s.code, s]));
+  // 동일한 stores 배열로 화면만 전환/필터 변경할 때 Map을 매번 새로 만들지 않습니다.
+  // stores가 실제로 변경되면 새 배열 참조가 들어오므로 자동으로 새 Map을 생성합니다.
+  const cached = storeMapCache.get(stores);
+  if (cached) return cached;
+  const map = new Map(stores.map((s) => [s.code, s]));
+  storeMapCache.set(stores, map);
+  return map;
 }
 
 function normalizeStoreNameKey(value: unknown) {
@@ -3720,17 +3788,23 @@ function resolveStoreInfo(
   stores: Store[],
 ) {
   const original = storeMap(stores).get(storeCode);
+  const uploadedName = norm(fallbackName);
+  const uploadedChannel = norm(fallback.channel);
+  const uploadedManager = normalizeManagerCode(fallback.manager);
+  const uploadedStoreType = norm(fallback.storeType);
 
   return {
-    code: storeCode || fallbackName || "미지정",
-    name: original?.name || fallbackName || storeCode || "미지정",
-    channel: original?.channel || fallback.channel || "미지정",
-    manager: original?.manager || fallback.manager || "미지정",
-    storeType: original?.storeType || fallback.storeType || "비매장",
+    code: storeCode || uploadedName || "미지정",
+    // 일별이익현황에 값이 있으면 거래처명/담당자/채널(매장구분)을 항상 최우선으로 사용합니다.
+    // 브랜드와 거래상태만 관리자 기준정보를 유지합니다.
+    name: uploadedName || original?.name || storeCode || "미지정",
+    channel: uploadedChannel || uploadedStoreType || original?.channel || "미지정",
+    manager: uploadedManager || original?.manager || "미지정",
+    storeType: uploadedStoreType || uploadedChannel || original?.storeType || "비매장",
     brand: displayBrand(original?.brand || fallback.brand),
     status: original?.status || "거래중",
     originalCode: storeCode,
-    originalName: original?.name || fallbackName || storeCode,
+    originalName: uploadedName || original?.name || storeCode,
   };
 }
 
@@ -3772,9 +3846,9 @@ function makeSale(
     // 일별이익현황 업로드값을 거래처명/담당자/채널의 최신 원본으로 사용합니다.
     // 브랜드/거래상태는 관리자 기준정보를 유지합니다.
     storeName: storeName || s?.name || storeCode,
-    channel: uploadedStoreType || s?.channel || "매장",
-    manager: uploadedManager || s?.manager || "",
-    storeType: uploadedStoreType || s?.storeType || "매장",
+    channel: uploadedStoreType || "미지정",
+    manager: normalizeManagerCode(uploadedManager || s?.manager),
+    storeType: uploadedStoreType || "미지정",
     brand: displayBrand(s?.brand),
     itemCode,
     itemName,
@@ -4273,7 +4347,7 @@ function toV3Payload(row: SalesRecord) {
     store_code: row.storeCode,
     store_name: row.storeName,
     channel: row.channel,
-    manager: row.manager,
+    manager: normalizeManagerCode(row.manager),
     store_type: row.storeType,
     brand: row.brand,
     item_code: row.itemCode,
@@ -4590,11 +4664,13 @@ function useChunkedSales(
     isSavingRef.current = true;
     try {
       const currentValue = valueRef.current;
-      const next = request.period === "current"
-        ? currentValue.filter((row) => !(row.period === "current" && request.uploadedDates.includes(row.saleDate)))
-        : currentValue.filter((row) => !(row.period === request.period && row.refMonth === request.refMonth));
-      const merged = dedupeSales([...next, ...request.rows]);
-      const savedToV3 = await replaceV3SalesBatch(request);
+      const effectiveRequest = request;
+
+      const next = effectiveRequest.period === "current"
+        ? currentValue.filter((row) => !(row.period === "current" && effectiveRequest.uploadedDates.includes(row.saleDate)))
+        : currentValue.filter((row) => !(row.period === effectiveRequest.period && row.refMonth === effectiveRequest.refMonth));
+      const merged = dedupeSales([...next, ...effectiveRequest.rows]);
+      const savedToV3 = await replaceV3SalesBatch(effectiveRequest);
       if (savedToV3) {
         setStorageMode("v3");
         valueRef.current = merged;
@@ -4861,7 +4937,7 @@ function autoManagerInitial(koreanName: string) {
 
 function uniqueManagerInitial(base: string, aliases: ManagerAlias[]) {
   const normalized = (base || "NEW").toUpperCase();
-  const used = new Set(aliases.map((item) => item.initial.trim().toUpperCase()).filter(Boolean));
+  const used = new Set(aliases.map((item) => normalizeManagerCode(item.initial)).filter(Boolean));
   if (!used.has(normalized)) return normalized;
   let suffix = 2;
   while (used.has(`${normalized}${suffix}`)) suffix += 1;
@@ -4938,6 +5014,10 @@ function estAccessStatusText(month: string, config: EstAccessConfig, nowMs = Dat
 export default function SalesReportClient() {
   const [active, setActive] = useState("EST 입력");
   const [isMobile, setIsMobile] = useState(false);
+  const [uiSettingsOpen, setUiSettingsOpen] = useState(false);
+  const [uiFontPt, setUiFontPt] = useState<number>(9);
+  const [uiTableDensity, setUiTableDensity] = useState<"compact" | "normal" | "roomy">("normal");
+  const [uiTableBorder, setUiTableBorder] = useState<"thin" | "normal" | "thick">("normal");
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [showIosInstallGuide, setShowIosInstallGuide] = useState(false);
   const [isAppInstalled, setIsAppInstalled] = useState(false);
@@ -4989,6 +5069,19 @@ export default function SalesReportClient() {
     dashMonth,
   );
 
+  // Display-only naming: the source sales records are never rewritten or persisted.
+  const displaySales = useMemo(() => {
+    const names = new Map(stores.map((store) => [norm(store.code), norm(store.name)]));
+    let changed = false;
+    const rows = sales.map((record) => {
+      const currentName = names.get(norm(record.storeCode));
+      if (!currentName || currentName === record.storeName) return record;
+      changed = true;
+      return { ...record, storeName: currentName };
+    });
+    return changed ? rows : sales;
+  }, [sales, stores]);
+
   useEffect(() => {
     salesRefreshRef.current = salesActions.refresh;
   }, [salesActions.refresh]);
@@ -5018,7 +5111,7 @@ export default function SalesReportClient() {
           storeType: "",
           brand: "",
         };
-        const manager = norm(row.manager).trim().toUpperCase();
+        const manager = normalizeManagerCode(row.manager);
         const rowChannel = norm(row.channel).trim();
         const rowStoreType = norm(row.storeType).trim();
         const resolvedChannel =
@@ -5045,6 +5138,10 @@ export default function SalesReportClient() {
       const latest = latestByCode.get(norm(store.code));
       if (!latest) return store;
 
+      // 일별이익현황의 최신 담당자/매장구분은 월초관리와 EST가 공유하는
+      // 거래처 마스터에 동기화합니다. 과거 파일이 최신값을 되돌리지 않도록
+      // 당월(current) 기록만 사용하고, 빈 값은 기존 정보를 덮어쓰지 않습니다.
+      // 거래상태/브랜드/히스토리/EST는 관리값이므로 변경하지 않습니다.
       const nextManager = latest.manager || store.manager;
       const nextChannel = latest.channel || store.channel;
       const nextStoreType = latest.storeType || store.storeType;
@@ -5070,10 +5167,10 @@ export default function SalesReportClient() {
       nextStores.push({
         code,
         name: latest.name || code,
-        manager: latest.manager || "",
+        manager: normalizeManagerCode(latest.manager),
         channel: latest.channel || "비매장",
         storeType: latest.storeType || latest.channel || "비매장",
-        brand: displayBrand(latest.brand || latest.name || code),
+        brand: latest.name || code,
         status: "거래중",
       });
     });
@@ -5167,6 +5264,22 @@ export default function SalesReportClient() {
     "ablab_code_mappings_v1",
     [],
   );
+  const [totalStoreMasterCodes, setTotalStoreMasterCodes] = useLocal<string[]>(
+    "ablab_total_store_master_codes_v1",
+    [],
+  );
+  // 원본 EST는 보존한 채 코드 이관 완료 거래처를 현재 코드로 투영합니다.
+  // EST를 실제로 수정·저장할 때만 정규화된 목록을 D1에 기록합니다.
+  const linkedEsts = useMemo(() => reconcileMigratedEsts(ests, codeMappings, stores),
+    [ests, codeMappings, stores]);
+  const setLinkedEsts: React.Dispatch<React.SetStateAction<EstRecord[]>> = (next) => {
+    setEsts((previous) => {
+      const linkedPrevious = reconcileMigratedEsts(previous, codeMappings, stores);
+      const resolved = typeof next === "function" ? (next as (prev: EstRecord[]) => EstRecord[])(linkedPrevious) : next;
+      return reconcileMigratedEsts(resolved, codeMappings, stores);
+    });
+  };
+
   const [itemCosts, setItemCosts] = useLocal<ItemCostRecord[]>(
     "ablab_item_costs_v1",
     initialItemCosts,
@@ -5179,6 +5292,321 @@ export default function SalesReportClient() {
     "month-start-manager-configs-v2",
     INITIAL_MANAGER_CONFIGS,
   );
+
+  const [salesChallengeExclusions, setSalesChallengeExclusions] = useLocal<SalesChallengeExclusion[]>(
+    SALES_CHALLENGE_EXCLUSIONS_KEY,
+    [],
+  );
+  const [salesChallengeManual, setSalesChallengeManual] = useLocal<SalesChallengeManualStore[]>(
+    SALES_CHALLENGE_MANUAL_KEY,
+    [],
+  );
+  const [salesChallengeSearch, setSalesChallengeSearch] = useState("");
+  const [salesChallengeSearchRows, setSalesChallengeSearchRows] = useState<SalesChallengeDetailRow[]>([]);
+  const [salesChallengeCandidateKeys, setSalesChallengeCandidateKeys] = useState<string[] | null>(null);
+  const [salesChallengeLoading, setSalesChallengeLoading] = useState(true);
+  const [salesChallengeModalOpen, setSalesChallengeModalOpen] = useState(false);
+  const [salesChallengeDetailLoading, setSalesChallengeDetailLoading] = useState(false);
+  const [salesChallengeDetailRows, setSalesChallengeDetailRows] = useState<SalesChallengeDetailRow[]>([]);
+  const [salesChallengeDetailError, setSalesChallengeDetailError] = useState("");
+
+  const salesChallengeExcludedKeys = useMemo(
+    () => new Set(salesChallengeExclusions.map((row) => row.key)),
+    [salesChallengeExclusions],
+  );
+  const salesChallengeManualKeys = useMemo(
+    () => new Set(salesChallengeManual.map((row) => row.key)),
+    [salesChallengeManual],
+  );
+  const salesChallengeAllKeys = useMemo(
+    () => Array.from(new Set([...(salesChallengeCandidateKeys || []), ...salesChallengeManual.map((row) => row.key)])),
+    [salesChallengeCandidateKeys, salesChallengeManual],
+  );
+  const visibleSalesChallengeDetailRows = useMemo(
+    () => isAdmin
+      ? salesChallengeDetailRows
+      : salesChallengeDetailRows.filter((row) => !salesChallengeExcludedKeys.has(row.key)),
+    [isAdmin, salesChallengeDetailRows, salesChallengeExcludedKeys],
+  );
+
+  useEffect(() => {
+    if (isMobile) return;
+    let cancelled = false;
+
+    async function loadSalesChallenge() {
+      setSalesChallengeLoading(true);
+      try {
+        // 상단 배너 숫자는 기존처럼 2번의 조회만 사용합니다.
+        // 상세 거래처/금액은 사용자가 배너를 클릭했을 때만 별도로 조회합니다.
+        const [historyRows, decemberSales] = await Promise.all([
+          loadPriorYearStoreHistory(SALES_CHALLENGE_HISTORY_BASE_MONTH),
+          loadV3SalesForMonth(SALES_CHALLENGE_HISTORY_BASE_MONTH, ["current"]),
+        ]);
+
+        const storeByCode = new Map<string, Store>(stores.map((store) => [norm(store.code), store]));
+        const storeByName = new Map<string, Store>(
+          stores.map((store) => [normalizeStoreNameKey(store.name), store]),
+        );
+
+        const resolveChallengeStore = (codeValue: unknown, nameValue: unknown) => {
+          const code = norm(codeValue);
+          const name = norm(nameValue);
+          const normalizedName = normalizeStoreNameKey(name);
+          const manual = codeMappings.find((mapping) =>
+            (norm(mapping.oldCode) && norm(mapping.oldCode) === code) ||
+            (normalizeStoreNameKey(mapping.oldName) && normalizeStoreNameKey(mapping.oldName) === normalizedName),
+          );
+          const mappedCode = norm(manual?.currentCode || code);
+          const mappedName = normalizeStoreNameKey(manual?.currentName || name);
+          return storeByCode.get(mappedCode) || storeByName.get(mappedName);
+        };
+
+        const challengeKeys = new Set<string>();
+        const priorKeys = new Set<string>();
+
+        historyRows.forEach((row) => {
+          const originalCode = norm(row.store_code);
+          const originalName = normalizeStoreNameKey(row.store_name);
+          const manual = codeMappings.find((mapping) =>
+            (norm(mapping.oldCode) && norm(mapping.oldCode) === originalCode) ||
+            (normalizeStoreNameKey(mapping.oldName) && normalizeStoreNameKey(mapping.oldName) === originalName),
+          );
+          const sameNameStore = storeByName.get(originalName);
+          // 총 거래처 리스트에 동일 이름의 정상 코드가 이미 있는데 현재 코드가 없다면
+          // 이카운트 거래처코드 오입력 후 수정된 과거 코드로 보고 Challenge에서 완전히 제외합니다.
+          if (!manual && originalCode && !storeByCode.has(originalCode) && sameNameStore && norm(sameNameStore.code) !== originalCode) return;
+          const code = norm(manual?.currentCode || originalCode);
+          const name = normalizeStoreNameKey(manual?.currentName || row.store_name);
+          if (code) priorKeys.add(`code:${code}`);
+          if (name) priorKeys.add(`name:${name}`);
+
+          const firstSaleDate = dateText(row.first_sale_date);
+          if (!firstSaleDate || firstSaleDate < SALES_CHALLENGE_START || firstSaleDate > SALES_CHALLENGE_END) return;
+
+          const store = resolveChallengeStore(row.store_code, row.store_name);
+          if (normalizeStoreType(store?.storeType, store?.channel) !== "매장") return;
+          challengeKeys.add(code ? `code:${code}` : `name:${name}`);
+        });
+
+        decemberSales.records
+          .filter((row) =>
+            row.period === "current" &&
+            row.saleDate >= SALES_CHALLENGE_START &&
+            row.saleDate <= SALES_CHALLENGE_END
+          )
+          .forEach((row) => {
+            const originalCode = norm(row.storeCode);
+            const originalName = normalizeStoreNameKey(row.storeName);
+            const manual = codeMappings.find((mapping) =>
+              (norm(mapping.oldCode) && norm(mapping.oldCode) === originalCode) ||
+              (normalizeStoreNameKey(mapping.oldName) && normalizeStoreNameKey(mapping.oldName) === originalName),
+            );
+            const sameNameStore = storeByName.get(originalName);
+            if (!manual && originalCode && !storeByCode.has(originalCode) && sameNameStore && norm(sameNameStore.code) !== originalCode) return;
+            const code = norm(manual?.currentCode || originalCode);
+            const name = normalizeStoreNameKey(manual?.currentName || row.storeName);
+            const existedBefore =
+              (code && priorKeys.has(`code:${code}`)) ||
+              (name && priorKeys.has(`name:${name}`));
+            if (existedBefore) return;
+
+            const uploadedType = normalizeStoreType(row.storeType, row.channel);
+            if (uploadedType !== "매장") return;
+            challengeKeys.add(code ? `code:${code}` : `name:${name}`);
+          });
+
+        if (!cancelled) setSalesChallengeCandidateKeys(Array.from(challengeKeys));
+      } catch (error) {
+        console.warn("Sales Challenge 신규 매장 집계 실패", error);
+        if (!cancelled) setSalesChallengeCandidateKeys(null);
+      } finally {
+        if (!cancelled) setSalesChallengeLoading(false);
+      }
+    }
+
+    loadSalesChallenge();
+    return () => { cancelled = true; };
+  }, [isMobile, stores, codeMappings]);
+
+  const salesChallengeCount = salesChallengeCandidateKeys
+    ? salesChallengeAllKeys.filter((key) => !salesChallengeExcludedKeys.has(key)).length
+    : null;
+  const salesChallengeAchieved = Math.min(salesChallengeCount || 0, SALES_CHALLENGE_TARGET);
+  const salesChallengeRemaining = Math.max(SALES_CHALLENGE_TARGET - (salesChallengeCount || 0), 0);
+  const salesChallengeProgress = Math.min(
+    ((salesChallengeCount || 0) / SALES_CHALLENGE_TARGET) * 100,
+    100,
+  );
+
+  async function openSalesChallengeDetail() {
+    setSalesChallengeModalOpen(true);
+    setSalesChallengeDetailLoading(true);
+    setSalesChallengeDetailError("");
+    try {
+      const months = ["2026-08", "2026-09", "2026-10", "2026-11", "2026-12"];
+      const [historyRows, ...monthResults] = await Promise.all([
+        loadPriorYearStoreHistory(SALES_CHALLENGE_HISTORY_BASE_MONTH),
+        ...months.map((month) => loadV3SalesForMonth(month, ["current"])),
+      ]);
+      const allSales = dedupeSales(monthResults.flatMap((result) => result.records))
+        .filter((row) =>
+          row.period === "current" &&
+          row.saleDate >= SALES_CHALLENGE_START &&
+          row.saleDate <= SALES_CHALLENGE_END
+        );
+
+      const storeByCode = new Map<string, Store>(stores.map((store) => [norm(store.code), store]));
+      const storeByName = new Map<string, Store>(stores.map((store) => [normalizeStoreNameKey(store.name), store]));
+      const identity = (codeValue: unknown, nameValue: unknown) => {
+        const originalCode = norm(codeValue);
+        const originalNameText = norm(nameValue);
+        const originalName = normalizeStoreNameKey(originalNameText);
+        const manual = codeMappings.find((mapping) =>
+          (norm(mapping.oldCode) && norm(mapping.oldCode) === originalCode) ||
+          (normalizeStoreNameKey(mapping.oldName) && normalizeStoreNameKey(mapping.oldName) === originalName),
+        );
+        const sameNameStore = storeByName.get(originalName);
+        const obsoleteWrongCode = Boolean(
+          !manual &&
+          originalCode &&
+          !storeByCode.has(originalCode) &&
+          sameNameStore &&
+          norm(sameNameStore.code) !== originalCode
+        );
+        const code = norm(manual?.currentCode || originalCode);
+        const displayName = norm(manual?.currentName || originalNameText);
+        const nameKey = normalizeStoreNameKey(displayName);
+        const store = storeByCode.get(code) || storeByName.get(nameKey);
+        const key = code ? `code:${code}` : `name:${nameKey}`;
+        return { code, displayName: store?.name || displayName || originalCode, nameKey, store, key, obsoleteWrongCode };
+      };
+
+      // 수동 추가 후보도 실제 업로드된 판매기록으로만 생성합니다.
+      // 검색 후 선택하기 전에는 Challenge 신규 매장 수에 반영되지 않습니다.
+      const saleCandidates = new Map<string, SalesChallengeDetailRow>();
+      allSales.forEach((row) => {
+        const resolved = identity(row.storeCode, row.storeName);
+        if (resolved.obsoleteWrongCode) return;
+        const previous = saleCandidates.get(resolved.key);
+        if (!previous) {
+          saleCandidates.set(resolved.key, {
+            key: resolved.key,
+            storeCode: resolved.code || row.storeCode,
+            storeName: resolved.displayName || row.storeName,
+            manager: normalizeManagerCode(resolved.store?.manager || row.manager),
+            firstSaleDate: row.saleDate,
+            salesAmount: Number(row.salesAmount || 0),
+            initialSalesAmount: Number(row.salesAmount || 0),
+          });
+        } else {
+          previous.salesAmount += Number(row.salesAmount || 0);
+          if (row.saleDate < previous.firstSaleDate) {
+            previous.firstSaleDate = row.saleDate;
+            previous.initialSalesAmount = Number(row.salesAmount || 0);
+          } else if (row.saleDate === previous.firstSaleDate) {
+            previous.initialSalesAmount = Number(previous.initialSalesAmount || 0) + Number(row.salesAmount || 0);
+          }
+        }
+      });
+      setSalesChallengeSearchRows(Array.from(saleCandidates.values()).sort((a,b) => a.storeName.localeCompare(b.storeName,"ko-KR")));
+
+      const firstSaleByKey = new Map<string, string>();
+      historyRows.forEach((row) => {
+        const resolved = identity(row.store_code, row.store_name);
+        if (resolved.obsoleteWrongCode) return;
+        const firstSaleDate = dateText(row.first_sale_date);
+        if (!firstSaleDate || firstSaleDate < SALES_CHALLENGE_START || firstSaleDate > SALES_CHALLENGE_END) return;
+        if (normalizeStoreType(resolved.store?.storeType, resolved.store?.channel) !== "매장") return;
+        firstSaleByKey.set(resolved.key, firstSaleDate);
+      });
+
+      // 12월 신규처럼 history API에 아직 포함되지 않은 매장은 실제 8~12월 매출의 최초일로 보완합니다.
+      const salesFirstByKey = new Map<string, string>();
+      allSales.forEach((row) => {
+        const resolved = identity(row.storeCode, row.storeName);
+        if (resolved.obsoleteWrongCode) return;
+        if (normalizeStoreType(row.storeType, row.channel) !== "매장") return;
+        const previous = salesFirstByKey.get(resolved.key);
+        if (!previous || row.saleDate < previous) salesFirstByKey.set(resolved.key, row.saleDate);
+      });
+      (salesChallengeCandidateKeys || []).forEach((key) => {
+        if (!firstSaleByKey.has(key) && salesFirstByKey.has(key)) firstSaleByKey.set(key, salesFirstByKey.get(key)!);
+      });
+
+      const detailMap = new Map<string, SalesChallengeDetailRow>();
+      salesChallengeAllKeys.forEach((key) => {
+        const sample = allSales.find((row) => identity(row.storeCode, row.storeName).key === key);
+        if (!sample) return;
+        const resolved = identity(sample.storeCode, sample.storeName);
+        detailMap.set(key, {
+          key,
+          storeCode: resolved.code || sample.storeCode,
+          storeName: resolved.displayName || sample.storeName,
+          manager: normalizeManagerCode(sample.manager || resolved.store?.manager),
+          firstSaleDate: firstSaleByKey.get(key) || salesFirstByKey.get(key) || "-",
+          salesAmount: 0,
+          initialSalesAmount: saleCandidates.get(key)?.initialSalesAmount || 0,
+          manual: salesChallengeManualKeys.has(key),
+        });
+      });
+      allSales.forEach((row) => {
+        const resolved = identity(row.storeCode, row.storeName);
+        if (resolved.obsoleteWrongCode) return;
+        const detail = detailMap.get(resolved.key);
+        if (!detail) return;
+        detail.salesAmount += Number(row.salesAmount || 0);
+        if (row.saleDate && (detail.firstSaleDate === "-" || row.saleDate < detail.firstSaleDate)) detail.firstSaleDate = row.saleDate;
+        if (!detail.manager) detail.manager = normalizeManagerCode(row.manager);
+      });
+
+      setSalesChallengeDetailRows(
+        Array.from(detailMap.values()).sort((a, b) =>
+          a.firstSaleDate.localeCompare(b.firstSaleDate) || a.storeName.localeCompare(b.storeName, "ko-KR"),
+        ),
+      );
+    } catch (error) {
+      console.error("Sales Challenge 상세 조회 실패", error);
+      setSalesChallengeDetailRows([]);
+      setSalesChallengeDetailError("Sales Challenge 상세 데이터를 불러오지 못했습니다.");
+    } finally {
+      setSalesChallengeDetailLoading(false);
+    }
+  }
+
+  function addSalesChallengeManual(row: SalesChallengeDetailRow) {
+    if (!isAdmin || salesChallengeManualKeys.has(row.key)) return;
+    if (!row.firstSaleDate || row.firstSaleDate === "-" || row.firstSaleDate < SALES_CHALLENGE_START || row.firstSaleDate > SALES_CHALLENGE_END) {
+      window.alert("챌린지 기간(2026년 8~12월)의 실제 매출이 있는 거래처만 추가할 수 있습니다.");
+      return;
+    }
+    setSalesChallengeManual((prev) => prev.some((entry) => entry.key === row.key) ? prev : [
+      ...prev,
+      { key: row.key, storeCode: row.storeCode, storeName: row.storeName, addedAt: new Date().toISOString() },
+    ]);
+    setSalesChallengeExclusions((prev) => prev.filter((entry) => entry.key !== row.key));
+    setSalesChallengeSearch("");
+    setSalesChallengeDetailRows((prev) => prev.some((item) => item.key === row.key) ? prev.map((item) => item.key === row.key ? {...item,manual:true} : item) : [...prev,{...row,manual:true}].sort((a,b) => a.firstSaleDate.localeCompare(b.firstSaleDate) || a.storeName.localeCompare(b.storeName,"ko-KR")));
+  }
+
+  function removeSalesChallengeManual(key: string) {
+    if (!isAdmin) return;
+    setSalesChallengeManual((prev) => prev.filter((row) => row.key !== key));
+  }
+
+  function excludeSalesChallengeStore(row: SalesChallengeDetailRow) {
+    if (!isAdmin) return;
+    if (salesChallengeExcludedKeys.has(row.key)) return;
+    if (!window.confirm(`${row.storeName} 거래처를 Sales Challenge 집계에서 제외할까요?\n실제 매출 데이터에는 영향을 주지 않습니다.`)) return;
+    setSalesChallengeExclusions((prev) => [
+      ...prev,
+      { key: row.key, storeCode: row.storeCode, storeName: row.storeName, excludedAt: new Date().toISOString() },
+    ]);
+  }
+
+  function restoreSalesChallengeStore(key: string) {
+    if (!isAdmin) return;
+    setSalesChallengeExclusions((prev) => prev.filter((row) => row.key !== key));
+  }
 
   useEffect(() => {
     const standalone =
@@ -5196,6 +5624,219 @@ export default function SalesReportClient() {
     media.addEventListener("change", syncViewport);
     return () => media.removeEventListener("change", syncViewport);
   }, []);
+
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem("ablab_ui_preferences_v1") || "{}");
+      if (Number.isFinite(Number(saved.fontPt))) setUiFontPt(Math.max(8, Math.min(14, Number(saved.fontPt))));
+      else if (["small", "normal", "large"].includes(saved.fontSize)) setUiFontPt(saved.fontSize === "small" ? 8 : saved.fontSize === "large" ? 10 : 9);
+      if (["compact", "normal", "roomy"].includes(saved.tableDensity)) setUiTableDensity(saved.tableDensity);
+      if (["thin", "normal", "thick"].includes(saved.tableBorder)) setUiTableBorder(saved.tableBorder);
+    } catch {
+      // 저장값이 손상되었으면 기본값을 사용합니다.
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "ablab_ui_preferences_v1",
+        JSON.stringify({ fontPt: uiFontPt, tableDensity: uiTableDensity, tableBorder: uiTableBorder }),
+      );
+    } catch {
+      // 브라우저 저장소를 사용할 수 없는 환경에서는 현재 세션에만 적용합니다.
+    }
+  }, [uiFontPt, uiTableDensity, uiTableBorder]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Enter") return;
+      const target = event.target as HTMLInputElement | null;
+      if (!target?.matches('input[data-est-amount="true"]')) return;
+      const root = document.querySelector('.sales-report-root');
+      if (!root) return;
+      const inputs = Array.from(root.querySelectorAll<HTMLInputElement>('input[data-est-amount="true"]'))
+        .filter((input) => !input.disabled && input.offsetParent !== null);
+      const index = inputs.indexOf(target);
+      if (index < 0) return;
+      const nextIndex = event.shiftKey ? index - 1 : index + 1;
+      if (nextIndex < 0 || nextIndex >= inputs.length) return;
+      event.preventDefault();
+      inputs[nextIndex].focus();
+      inputs[nextIndex].select();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [isMobile, active]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const root = document.querySelector<HTMLElement>('.sales-report-root');
+    if (!root) return;
+    const storageKey = 'ablab_column_widths_v1';
+    const loadWidths = () => {
+      try { return JSON.parse(window.localStorage.getItem(storageKey) || '{}') as Record<string, number>; }
+      catch { return {}; }
+    };
+    const saveWidths = (value: Record<string, number>) => {
+      try { window.localStorage.setItem(storageKey, JSON.stringify(value)); } catch {}
+    };
+    const itemProfitKey = (index: number) => `${active}::item-profit::${index}`;
+    const syncItemProfitTableWidth = (table: HTMLTableElement) => {
+      const cols = Array.from(table.querySelectorAll<HTMLTableColElement>('colgroup col[data-col-index]'));
+      if (!cols.length) return;
+      const total = cols.reduce((sum, col) => sum + (parseFloat(col.style.width || '0') || 0), 0);
+      const viewport = table.parentElement?.clientWidth || 0;
+      table.style.width = `${Math.max(total, viewport)}px`;
+      table.style.minWidth = '100%';
+    };
+    const applyItemProfitWidth = (table: HTMLTableElement, index: number, width: number) => {
+      const col = table.querySelector<HTMLTableColElement>(`col[data-col-index="${index}"]`);
+      if (!col) return;
+      const safe = Math.max(55, Math.min(520, width));
+      col.style.width = `${safe}px`;
+      syncItemProfitTableWidth(table);
+    };
+    const autoFitItemProfit = (table: HTMLTableElement, index: number) => {
+      let maxWidth = 55;
+      Array.from(table.tBodies).forEach((tbody) => {
+        Array.from(tbody.rows).forEach((row) => {
+          const cell = row.cells.item(index) as HTMLElement | null;
+          if (!cell) return;
+          maxWidth = Math.max(maxWidth, Math.ceil(cell.scrollWidth + 20));
+        });
+      });
+      const width = Math.max(55, Math.min(520, maxWidth));
+      applyItemProfitWidth(table, index, width);
+      const widths = loadWidths(); widths[itemProfitKey(index)] = width; saveWidths(widths);
+    };
+    const headerForCell = (cell: HTMLTableCellElement) => {
+      const table = cell.closest('table');
+      if (!table) return null;
+      const headerRow = table.tHead?.rows.item(table.tHead.rows.length - 1) || table.rows.item(0);
+      return headerRow?.cells.item(cell.cellIndex) as HTMLTableCellElement | null;
+    };
+    const cellKey = (th: HTMLTableCellElement) => {
+      const table = th.closest('table');
+      if (!table) return '';
+      const tables = Array.from(root.querySelectorAll('table'));
+      const tableIndex = tables.indexOf(table);
+      const label = (th.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+      return `${active}::${tableIndex}::${th.cellIndex}::${label}`;
+    };
+    const applyWidth = (th: HTMLTableCellElement, width: number) => {
+      const table = th.closest('table');
+      if (!table) return;
+      const safe = Math.max(55, Math.min(520, width));
+      Array.from(table.rows).forEach((row) => {
+        const cell = row.cells.item(th.cellIndex) as HTMLElement | null;
+        if (!cell) return;
+        cell.style.width = `${safe}px`;
+        cell.style.minWidth = `${safe}px`;
+        cell.style.maxWidth = `${safe}px`;
+      });
+    };
+    const autoFit = (th: HTMLTableCellElement) => {
+      const table = th.closest('table');
+      if (!table) return;
+      let maxWidth = 55;
+      Array.from(table.rows).forEach((row) => {
+        const cell = row.cells.item(th.cellIndex) as HTMLElement | null;
+        if (!cell) return;
+        const previousWidth = cell.style.width;
+        const previousMin = cell.style.minWidth;
+        const previousMax = cell.style.maxWidth;
+        cell.style.width = 'auto'; cell.style.minWidth = '0'; cell.style.maxWidth = 'none';
+        maxWidth = Math.max(maxWidth, Math.ceil(cell.scrollWidth + 18));
+        cell.style.width = previousWidth; cell.style.minWidth = previousMin; cell.style.maxWidth = previousMax;
+      });
+      const width = Math.max(55, Math.min(520, maxWidth));
+      applyWidth(th, width);
+      const widths = loadWidths(); widths[cellKey(th)] = width; saveWidths(widths);
+    };
+    const reapplySaved = () => {
+      const widths = loadWidths();
+      root.querySelectorAll<HTMLTableCellElement>('table thead th').forEach((th) => {
+        if (th.closest('table.item-profit-table')) return;
+        const width = widths[cellKey(th)];
+        if (width) applyWidth(th, width);
+      });
+      root.querySelectorAll<HTMLTableElement>('table.item-profit-table').forEach((table) => {
+        table.querySelectorAll<HTMLTableColElement>('colgroup col[data-col-index]').forEach((col) => {
+          const index = Number(col.dataset.colIndex);
+          const width = widths[itemProfitKey(index)];
+          if (width) col.style.width = `${Math.max(55, Math.min(520, width))}px`;
+        });
+        syncItemProfitTableWidth(table);
+      });
+    };
+    reapplySaved();
+    const observer = new MutationObserver(() => window.requestAnimationFrame(reapplySaved));
+    observer.observe(root, { childList: true, subtree: true });
+
+    let resizing: { th: HTMLTableCellElement; startX: number; startWidth: number; key: string } | null = null;
+    let itemResizing: { table: HTMLTableElement; index: number; startX: number; startWidth: number; key: string } | null = null;
+    const targetCell = (event: PointerEvent | MouseEvent) => (event.target as HTMLElement | null)?.closest('th,td') as HTMLTableCellElement | null;
+    const nearRightEdge = (cell: HTMLTableCellElement, clientX: number) => { const rect = cell.getBoundingClientRect(); return rect.right - clientX <= 8 && clientX >= rect.right - 12; };
+    const pointerMove = (event: PointerEvent) => {
+      if (itemResizing) { applyItemProfitWidth(itemResizing.table, itemResizing.index, itemResizing.startWidth + event.clientX - itemResizing.startX); return; }
+      if (resizing) { applyWidth(resizing.th, resizing.startWidth + event.clientX - resizing.startX); return; }
+      const cell = targetCell(event);
+      root.querySelectorAll<HTMLElement>('[data-resize-hover="1"]').forEach((node) => { if (node !== cell) { node.style.cursor=''; delete node.dataset.resizeHover; } });
+      if (!cell || !root.contains(cell)) return;
+      if (nearRightEdge(cell, event.clientX)) { cell.style.cursor='col-resize'; cell.dataset.resizeHover='1'; }
+      else { cell.style.cursor=''; delete cell.dataset.resizeHover; }
+    };
+    const pointerDown = (event: PointerEvent) => {
+      const cell = targetCell(event);
+      if (!cell || !root.contains(cell) || !nearRightEdge(cell, event.clientX)) return;
+      const itemTable = cell.closest('table.item-profit-table') as HTMLTableElement | null;
+      if (itemTable && (cell.tagName === 'TD' || cell.dataset.colIndex !== undefined)) {
+        const index = cell.dataset.colIndex !== undefined ? Number(cell.dataset.colIndex) : cell.cellIndex;
+        event.preventDefault(); event.stopPropagation();
+        itemResizing = { table: itemTable, index, startX: event.clientX, startWidth: cell.getBoundingClientRect().width, key: itemProfitKey(index) };
+        document.body.style.userSelect='none'; document.body.style.cursor='col-resize';
+        return;
+      }
+      const th = headerForCell(cell); if (!th || th.closest('table.item-profit-table')) return;
+      event.preventDefault(); event.stopPropagation();
+      resizing = { th, startX: event.clientX, startWidth: th.getBoundingClientRect().width, key: cellKey(th) };
+      document.body.style.userSelect='none'; document.body.style.cursor='col-resize';
+    };
+    const pointerUp = () => {
+      if (itemResizing) {
+        const col = itemResizing.table.querySelector<HTMLTableColElement>(`col[data-col-index="${itemResizing.index}"]`);
+        const widths = loadWidths(); widths[itemResizing.key] = Math.round(parseFloat(col?.style.width || String(itemResizing.startWidth))); saveWidths(widths);
+        itemResizing = null; document.body.style.userSelect=''; document.body.style.cursor='';
+        return;
+      }
+      if (!resizing) return;
+      const widths = loadWidths(); widths[resizing.key] = Math.round(resizing.th.getBoundingClientRect().width); saveWidths(widths);
+      resizing=null; document.body.style.userSelect=''; document.body.style.cursor='';
+    };
+    const doubleClick = (event: MouseEvent) => {
+      const cell = targetCell(event);
+      if (!cell || !root.contains(cell) || !nearRightEdge(cell, event.clientX)) return;
+      const itemTable = cell.closest('table.item-profit-table') as HTMLTableElement | null;
+      if (itemTable && (cell.tagName === 'TD' || cell.dataset.colIndex !== undefined)) {
+        const index = cell.dataset.colIndex !== undefined ? Number(cell.dataset.colIndex) : cell.cellIndex;
+        event.preventDefault(); event.stopPropagation(); autoFitItemProfit(itemTable, index);
+        return;
+      }
+      const th = headerForCell(cell); if (!th || th.closest('table.item-profit-table')) return;
+      event.preventDefault(); event.stopPropagation(); autoFit(th);
+    };
+    root.addEventListener('pointermove', pointerMove);
+    root.addEventListener('pointerdown', pointerDown, true);
+    root.addEventListener('dblclick', doubleClick, true);
+    window.addEventListener('pointerup', pointerUp);
+    return () => {
+      observer.disconnect(); root.removeEventListener('pointermove', pointerMove); root.removeEventListener('pointerdown', pointerDown, true); root.removeEventListener('dblclick', doubleClick, true); window.removeEventListener('pointerup', pointerUp);
+      document.body.style.userSelect=''; document.body.style.cursor='';
+    };
+  }, [isMobile, active]);
 
   useEffect(() => {
     const supported =
@@ -5352,7 +5993,7 @@ export default function SalesReportClient() {
   }
 
   useEffect(() => {
-    if (isMobile && active !== "대시보드" && active !== "매출현황") {
+    if (isMobile && active !== "대시보드" && active !== "매출현황" && active !== "품목현황") {
       setActive("대시보드");
     }
   }, [isMobile, active]);
@@ -5564,21 +6205,20 @@ export default function SalesReportClient() {
     <main
       className="sales-report-root h-screen overflow-hidden bg-white text-black"
       data-active={active}
-      style={{ fontFamily: '"Malgun Gothic", "맑은 고딕", sans-serif' }}
+            data-table-density={uiTableDensity}
+      data-table-border={uiTableBorder}
+      style={{ fontFamily: '"Malgun Gothic", "맑은 고딕", sans-serif', ["--body-font-pt" as string]: `${uiFontPt}pt` }}
     >
       {isMobile && (
         <header className="mobile-app-header sticky top-0 z-[90] border-b border-slate-100 bg-white">
-          <div className="flex h-[58px] items-center justify-between px-4">
-            <button type="button" aria-label="메뉴" className="flex h-10 w-10 items-center justify-start text-slate-700">
-              <span className="text-[22px] leading-none">☰</span>
-            </button>
-            <div className="flex items-center gap-2">
+          <div className="flex h-[58px] items-center justify-between gap-3 px-4">
+            <div className="flex min-w-0 items-center gap-2">
               <span className="flex items-end gap-[2px]" aria-hidden="true">
                 <i className="block h-2 w-1.5 rounded-sm bg-blue-500" />
                 <i className="block h-3.5 w-1.5 rounded-sm bg-blue-500" />
                 <i className="block h-5 w-1.5 rounded-sm bg-blue-600" />
               </span>
-              <span className="text-[16px] font-black tracking-tight text-slate-900">Sales Report</span>
+              <span className="truncate text-[16px] font-black tracking-tight text-slate-900">Sales Report</span>
             </div>
             <button
               type="button"
@@ -5598,7 +6238,7 @@ export default function SalesReportClient() {
       )}
 
       {!isMobile && (
-        <header className="sticky top-0 z-40 border-b border-slate-200 bg-white">
+        <header className="desktop-info-header sticky top-0 z-40 border-b border-slate-200 bg-white">
           <div className="flex h-[62px] items-center gap-5 px-5 pl-[78px]">
             <div className="flex shrink-0 items-center gap-2 border-r border-slate-200 pr-5">
               <span className="flex items-end gap-[2px]" aria-hidden="true">
@@ -5642,13 +6282,76 @@ export default function SalesReportClient() {
                 <div className="text-[9px] font-bold text-slate-500">진행일수</div>
                 <div className="mt-0.5 text-[13px] font-black text-slate-900">{tg.progressedDays}일</div>
               </div>
-              <div className="min-w-[76px] px-4">
+              <div className="min-w-[76px] border-r border-slate-200 px-4">
                 <div className="text-[9px] font-bold text-slate-500">잔여일수</div>
                 <div className="mt-0.5 text-[13px] font-black text-slate-900">{tg.remainingDays}일</div>
               </div>
+              <div className="relative ml-2 shrink-0">
+                <button type="button" onClick={() => setUiSettingsOpen((value) => !value)} className="h-9 rounded-xl border border-slate-300 bg-white px-3 text-[11px] font-black text-slate-700 hover:bg-slate-50">⚙ 화면 설정</button>
+                {uiSettingsOpen && (
+                  <div className="absolute left-0 top-[42px] z-[160] w-[310px] rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-2xl">
+                    <div className="flex items-center justify-between"><h3 className="font-black text-slate-900">화면 보기 설정</h3><button type="button" onClick={() => setUiSettingsOpen(false)} className="rounded-lg px-2 py-1 font-black text-slate-500 hover:bg-slate-100">×</button></div>
+                    <div className="mt-4 space-y-4">
+                      <div>
+                        <div className="mb-1.5 font-extrabold text-slate-500">표/본문 글씨 크기</div>
+                        <div className="flex items-center gap-2">
+                          <button type="button" onClick={() => setUiFontPt((value) => Math.max(8, value - 1))} className="h-9 w-9 rounded-lg border border-slate-300 bg-white font-black">−</button>
+                          <select value={uiFontPt} onChange={(event) => setUiFontPt(Number(event.target.value))} className="h-9 flex-1 rounded-lg border border-slate-300 bg-white px-3 font-black">
+                            {[8,9,10,11,12,13,14].map((pt) => <option key={pt} value={pt}>{pt}pt</option>)}
+                          </select>
+                          <button type="button" onClick={() => setUiFontPt((value) => Math.min(14, value + 1))} className="h-9 w-9 rounded-lg border border-slate-300 bg-white font-black">+</button>
+                        </div>
+                        <div className="mt-1 text-slate-400">※ 상단 정보바는 11pt로 고정됩니다.</div>
+                      </div>
+                      <div><div className="mb-1.5 font-extrabold text-slate-500">표 간격</div><div className="grid grid-cols-3 gap-1">{([['compact','좁게'],['normal','기본'],['roomy','넓게']] as const).map(([value,label]) => <button key={value} type="button" onClick={() => setUiTableDensity(value)} className={`h-8 rounded-lg border font-bold ${uiTableDensity === value ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-300 bg-white text-slate-600'}`}>{label}</button>)}</div></div>
+                      <div><div className="mb-1.5 font-extrabold text-slate-500">표 테두리</div><div className="grid grid-cols-3 gap-1">{([['thin','얇게'],['normal','기본'],['thick','굵게']] as const).map(([value,label]) => <button key={value} type="button" onClick={() => setUiTableBorder(value)} className={`h-8 rounded-lg border font-bold ${uiTableBorder === value ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-300 bg-white text-slate-600'}`}>{label}</button>)}</div></div>
+                      <div className="rounded-xl bg-slate-50 p-3 font-semibold leading-5 text-slate-500">표 안쪽 세로선을 드래그하면 컬럼 너비를 조절할 수 있고, 더블클릭하면 내용에 맞춰 자동 조절됩니다.</div>
+                      <button type="button" onClick={() => { try { window.localStorage.removeItem('ablab_column_widths_v1'); } catch {} document.querySelectorAll<HTMLElement>('.sales-report-root table th, .sales-report-root table td').forEach((cell) => { cell.style.width=''; cell.style.minWidth=''; cell.style.maxWidth=''; }); }} className="h-9 w-full rounded-lg border border-slate-300 bg-white font-black text-slate-700 hover:bg-slate-50">컬럼 너비 초기화</button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-3">
+              <button
+                type="button"
+                onClick={openSalesChallengeDetail}
+                className="relative w-[350px] overflow-hidden rounded-xl border border-orange-300 bg-gradient-to-r from-orange-50 via-rose-50 to-amber-50 px-3 py-1.5 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-orange-300"
+                title="클릭하여 Sales Challenge 신규 매장 상세 보기"
+                aria-label="Sales Challenge 상세 보기"
+              >
+                <div className="relative flex items-center gap-2">
+                  <div className="shrink-0">
+                    <div className="whitespace-nowrap text-[10px] font-black tracking-tight text-slate-900">✈️ Sales CHALLENGE</div>
+                    <div className="mt-0.5 whitespace-nowrap text-[7px] font-bold text-slate-500">2026.08 ~ 2026.12 · 신규 매장 50개</div>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="whitespace-nowrap text-[9px] font-black text-slate-700">
+                        {salesChallengeLoading ? "집계 중..." : `${salesChallengeAchieved} / ${SALES_CHALLENGE_TARGET}`}
+                      </div>
+                      <div className="whitespace-nowrap text-[9px] font-black text-rose-600">
+                        {salesChallengeLoading ? "" : salesChallengeRemaining === 0 ? (
+                          "🎉 GO!"
+                        ) : (
+                          <span className="inline-flex items-center gap-0.5">🔥 목표까지 <strong className="inline-block animate-pulse text-[13px] text-red-600">{salesChallengeRemaining}</strong>개!</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white/90 ring-1 ring-orange-200">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-orange-400 via-red-500 to-rose-600 transition-[width] duration-1000 ease-out"
+                        style={{ width: `${salesChallengeLoading ? 0 : salesChallengeProgress}%` }}
+                      />
+                    </div>
+                    <div className="mt-0.5 text-right text-[7px] font-extrabold text-orange-700">
+                      {salesChallengeLoading ? "" : `${salesChallengeProgress.toFixed(0)}%`}
+                    </div>
+                  </div>
+                </div>
+              </button>
+
               <button
                 type="button"
                 onClick={requestLatestEcountSync}
@@ -5674,6 +6377,136 @@ export default function SalesReportClient() {
             </div>
           </div>
         </header>
+      )}
+
+      {!isMobile && salesChallengeModalOpen && (
+        <div
+          className="fixed inset-0 z-[210] flex items-center justify-center bg-black/45 p-5"
+          onMouseDown={() => setSalesChallengeModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-orange-200 bg-white shadow-2xl"
+            onMouseDown={(event) => event.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Sales Challenge 상세"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-orange-200 bg-gradient-to-r from-orange-50 via-rose-50 to-amber-50 px-5 py-4">
+              <div>
+                <div className="flex items-center gap-3">
+                  <h2 className="text-lg font-black text-slate-900">✈️ Sales CHALLENGE 상세</h2>
+                  <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-orange-700 ring-1 ring-orange-200">
+                    {salesChallengeCount ?? 0} / {SALES_CHALLENGE_TARGET}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs font-bold text-slate-500">2026.08 ~ 2026.12 · 신규 매장 기준 · 초도 매출은 첫 매출일 공급가액 합계</p>
+              </div>
+              <button type="button" onClick={() => setSalesChallengeModalOpen(false)} className="h-9 rounded-lg border border-slate-300 bg-white px-4 text-xs font-black text-slate-700 hover:bg-slate-50">닫기</button>
+            </div>
+
+            <div className={`grid ${isAdmin ? "grid-cols-3" : "grid-cols-2"} gap-3 border-b border-slate-200 px-5 py-3`}>
+              <div className="rounded-xl bg-orange-50 px-4 py-3 text-center"><div className="text-[10px] font-black text-orange-700">현재 달성</div><div className="mt-1 text-xl font-black text-orange-600">{salesChallengeCount ?? 0}개</div></div>
+              <div className="rounded-xl bg-rose-50 px-4 py-3 text-center"><div className="text-[10px] font-black text-rose-700">목표까지</div><div className="mt-1 text-xl font-black text-rose-600">{salesChallengeRemaining}개</div></div>
+              {isAdmin && <div className="rounded-xl bg-slate-50 px-4 py-3 text-center"><div className="text-[10px] font-black text-slate-600">관리자 수동 추가 / 제외</div><div className="mt-1 text-xl font-black text-slate-800">{salesChallengeManual.length} / {salesChallengeExclusions.length}개</div></div>}
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-auto px-5 py-4">
+              {isAdmin && (
+                <div className="mb-4 rounded-xl border border-orange-200 bg-orange-50/50 p-3">
+                  <div className="mb-2 text-xs font-black text-slate-800">+ 신규 매장 수동 추가 (관리자)</div>
+                  <input value={salesChallengeSearch} onChange={(event) => setSalesChallengeSearch(event.target.value)} placeholder="거래처명 또는 거래처코드 검색" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs outline-none focus:border-orange-400" />
+                  {salesChallengeSearch.trim() && (
+                    <div className="mt-2 max-h-44 overflow-auto rounded-lg border border-slate-200 bg-white">
+                      {salesChallengeSearchRows.filter((row) =>
+                        (row.storeName + " " + row.storeCode).toLowerCase().includes(salesChallengeSearch.trim().toLowerCase())
+                      ).slice(0, 20).map((row) => {
+                        const included = salesChallengeAllKeys.includes(row.key) && !salesChallengeExcludedKeys.has(row.key);
+                        return (
+                          <div key={row.key} className="flex items-center justify-between gap-3 border-b border-slate-100 px-3 py-2 text-[11px] last:border-b-0">
+                            <div className="min-w-0"><div className="font-black text-slate-800">{row.storeName} <span className="font-normal text-slate-500">({row.storeCode})</span></div><div className="text-slate-500">초도 {row.firstSaleDate} · {won(row.initialSalesAmount || 0)}원 · 누적 {won(row.salesAmount)}원</div></div>
+                            <button type="button" disabled={included} onClick={() => addSalesChallengeManual(row)} className="shrink-0 rounded-lg bg-orange-500 px-3 py-1.5 font-black text-white disabled:bg-slate-200 disabled:text-slate-500">{included ? "반영됨" : "추가"}</button>
+                          </div>
+                        );
+                      })}
+                      {!salesChallengeSearchRows.some((row) => (row.storeName + " " + row.storeCode).toLowerCase().includes(salesChallengeSearch.trim().toLowerCase())) && <div className="px-3 py-4 text-xs text-slate-500">8~12월 매출자료에서 일치하는 거래처를 찾지 못했어.</div>}
+                    </div>
+                  )}
+                </div>
+              )}
+              {salesChallengeDetailLoading ? (
+                <div className="flex min-h-[260px] items-center justify-center text-sm font-bold text-slate-500">상세 거래처와 매출금액을 불러오는 중...</div>
+              ) : salesChallengeDetailError ? (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-5 text-center text-sm font-bold text-red-700">{salesChallengeDetailError}</div>
+              ) : (
+                <>
+                  <div className="overflow-hidden rounded-xl border border-slate-200">
+                    <table className="w-full border-separate border-spacing-0 text-[11px]">
+                      <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700">
+                        <tr>
+                          <th className="border-b border-slate-200 px-3 py-2 text-left">거래처명</th>
+                          <th className="border-b border-slate-200 px-3 py-2 text-center">담당자</th>
+                          <th className="border-b border-slate-200 px-3 py-2 text-center">최초 매출일</th>
+                          <th className="border-b border-slate-200 px-3 py-2 text-right">초도 매출</th>
+                          <th className="border-b border-slate-200 px-3 py-2 text-right">누적 공급가액</th>
+                          <th className="border-b border-slate-200 px-3 py-2 text-center">상태</th>
+                          {isAdmin && <th className="border-b border-slate-200 px-3 py-2 text-center">관리</th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {visibleSalesChallengeDetailRows.map((row) => {
+                          const excluded = salesChallengeExcludedKeys.has(row.key);
+                          return (
+                            <tr key={row.key} className={excluded ? "bg-slate-50 text-slate-400" : "hover:bg-orange-50/40"}>
+                              <td className="border-b border-slate-100 px-3 py-2 font-extrabold">{row.storeName}</td>
+                              <td className="border-b border-slate-100 px-3 py-2 text-center font-bold">{row.manager || "-"}</td>
+                              <td className="border-b border-slate-100 px-3 py-2 text-center font-semibold">{row.firstSaleDate}</td>
+                              <td className="border-b border-slate-100 px-3 py-2 text-right font-black">{won(row.initialSalesAmount || 0)}원</td>
+                              <td className="border-b border-slate-100 px-3 py-2 text-right font-black">{won(row.salesAmount)}원</td>
+                              <td className="border-b border-slate-100 px-3 py-2 text-center">
+                                {excluded
+                                  ? <span className="rounded-full bg-slate-200 px-2 py-1 font-black text-slate-600">제외됨</span>
+                                  : <span className="rounded-full bg-emerald-50 px-2 py-1 font-black text-emerald-700 ring-1 ring-emerald-200">{row.manual ? "관리자 추가" : "집계중"}</span>}
+                              </td>
+                              {isAdmin && (
+                                <td className="border-b border-slate-100 px-3 py-2 text-center">
+                                  <div className="flex justify-center gap-1">
+                                    {excluded ? (
+                                      <button type="button" onClick={() => restoreSalesChallengeStore(row.key)} className="rounded-lg border border-blue-300 bg-white px-2 py-1.5 font-black text-blue-700 hover:bg-blue-50">제외 해제</button>
+                                    ) : (
+                                      <button type="button" onClick={() => excludeSalesChallengeStore(row)} className="rounded-lg border border-red-300 bg-white px-2 py-1.5 font-black text-red-700 hover:bg-red-50">제외</button>
+                                    )}
+                                    {row.manual && <button type="button" onClick={() => removeSalesChallengeManual(row.key)} className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-black text-slate-600">수동 해제</button>}
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                        {!visibleSalesChallengeDetailRows.length && (
+                          <tr><td colSpan={isAdmin ? 7 : 6} className="px-3 py-12 text-center font-bold text-slate-400">해당 기간의 신규 매장이 없습니다.</td></tr>
+                        )}
+                      </tbody>
+                      {!!visibleSalesChallengeDetailRows.length && (
+                        <tfoot className="bg-slate-50">
+                          <tr>
+                            <td colSpan={4} className="border-t border-slate-200 px-3 py-2.5 font-black text-slate-700">집계 대상 누적 합계</td>
+                            <td className="border-t border-slate-200 px-3 py-2.5 text-right font-black text-orange-700">
+                              {won(visibleSalesChallengeDetailRows.filter((row) => !salesChallengeExcludedKeys.has(row.key)).reduce((sum, row) => sum + row.salesAmount, 0))}원
+                            </td>
+                            <td colSpan={isAdmin ? 2 : 1} className="border-t border-slate-200 px-3 py-2.5" />
+                          </tr>
+                        </tfoot>
+                      )}
+                    </table>
+                  </div>
+                  {isAdmin && (
+                    <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] font-bold text-amber-800">관리자의 ‘제외’는 Sales Challenge 집계에서만 제외합니다. 비관리자 화면에는 제외 거래처가 표시되지 않습니다. 또한 총 거래처 리스트에 동일 이름의 정상 코드가 존재하는데 과거 코드가 더 이상 존재하지 않으면, 이카운트 코드 오입력 후 수정된 자료로 보고 Challenge에서 자동 제거합니다. 실제 매출 원본은 변경하지 않습니다.</p>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {!isMobile && (
@@ -5876,7 +6709,7 @@ export default function SalesReportClient() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-lg font-extrabold text-slate-900">이익률 알림 설정</h2>
-                <p className="mt-1 text-xs font-semibold text-slate-500">규칙별로 기준 이익률, 적용 채널, 표시할 화면을 선택할 수 있습니다. 채널을 선택하지 않으면 전체 채널에 적용되며 설정은 D1에 공유되어 모든 PC에 동일하게 적용됩니다.</p>
+                <p className="mt-1 text-xs font-semibold text-slate-500">규칙별로 기준 이익률, 적용 채널, 표시할 화면을 선택할 수 있습니다. 채널을 선택하지 않으면 전체 채널에 적용됩니다. 매장/비매장에 서로 다른 기준을 적용하려면 규칙을 각각 만들어 채널을 선택하세요. 설정은 D1에 공유되어 모든 PC에 동일하게 적용됩니다.</p>
               </div>
               <button type="button" onClick={() => setProfitAlertSettingsOpen(false)} className="rounded-lg px-2 py-1 text-lg font-bold text-slate-500 hover:bg-slate-100">×</button>
             </div>
@@ -6264,28 +7097,16 @@ export default function SalesReportClient() {
           /* 품목분석 손익요약: 헤더·SUBTOTAL·본문을 하나의 table/colgroup으로 렌더링 */
           .sales-report-root .item-profit-scroll {
             position: relative;
-            height: clamp(300px, calc(100vh - 430px), 600px);
+            height: clamp(420px, calc(100vh - 315px), 720px);
             overflow-y: auto;
-            overflow-x: hidden;
+            overflow-x: auto;
             scrollbar-gutter: stable;
             background: #fff;
             isolation: isolate;
           }
-          /* 고정 헤더 뒤로 스크롤되는 본문이 비치지 않도록 흰색 차단막을 둔다. */
-          .sales-report-root .item-profit-scroll::before {
-            content: "";
-            position: sticky;
-            top: 0;
-            z-index: 24;
-            display: block;
-            width: 100%;
-            height: 112px;
-            margin-bottom: -112px;
-            background: #fff;
-            pointer-events: none;
-          }
           .sales-report-root .item-profit-table {
-            width: 100%;
+            width: 1650px;
+            min-width: 100%;
             table-layout: fixed;
             border-collapse: separate;
             border-spacing: 0;
@@ -6307,38 +7128,38 @@ export default function SalesReportClient() {
           .sales-report-root .item-profit-table thead tr:first-child > th {
             border-top: 1px solid #e5e7eb !important;
           }
-          .sales-report-root .item-profit-table thead th {
+          /* 품목분석 헤더 + SUBTOTAL 전체를 하나의 고정 헤더 그룹으로 묶습니다.
+             매출현황 상단 헤더처럼 세로 스크롤 시 통째로 움직이지 않습니다. */
+          .sales-report-root .item-profit-table thead {
             position: sticky !important;
+            top: 0 !important;
+            z-index: 80 !important;
+            background: #fff !important;
+            box-shadow: 0 2px 0 0 #cbd5e1;
+            transform: translateZ(0);
+          }
+          .sales-report-root .item-profit-table thead th {
+            position: relative !important;
+            top: auto !important;
+            z-index: 1 !important;
             background-clip: border-box !important;
             opacity: 1 !important;
             overflow: hidden;
           }
           .sales-report-root .item-profit-table thead tr:nth-child(1) th {
-            top: 0;
-            z-index: 43;
             height: 34px;
-            transform: translateZ(0);
           }
           .sales-report-root .item-profit-table thead tr:nth-child(2) th {
-            top: 34px;
-            z-index: 42;
             height: 44px;
-            transform: translateZ(0);
           }
           .sales-report-root .item-profit-table thead tr:nth-child(3) th {
-            top: 78px;
-            z-index: 41;
             height: 34px;
             background: #fff8dc !important;
             border-radius: 0 !important;
-            box-shadow: 0 1px 0 #e5e7eb !important;
-            transform: translateZ(0);
+            box-shadow: inset 0 1px 0 #e5e7eb, 0 2px 0 #cbd5e1 !important;
           }
           .sales-report-root .item-profit-table thead th[rowspan="2"] {
-            top: 0 !important;
-            z-index: 44;
             height: 78px;
-            transform: translateZ(0);
           }
           .sales-report-root .item-profit-table thead th::before,
           .sales-report-root .item-profit-table thead th::after {
@@ -6373,12 +7194,20 @@ export default function SalesReportClient() {
             letter-spacing: -0.02em;
           }
           .sales-report-root .item-profit-table .item-name-cell {
-            overflow: visible;
-            text-overflow: clip;
-            white-space: nowrap;
-            word-break: normal;
-            overflow-wrap: normal;
+            overflow: hidden;
+            white-space: normal;
+            word-break: keep-all;
+            overflow-wrap: anywhere;
             line-height: 1.35;
+          }
+          .sales-report-root .item-profit-table .item-name-two-line {
+            display: -webkit-box;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 2;
+            overflow: hidden;
+            white-space: normal;
+            line-height: 1.35;
+            max-height: 2.7em;
           }
 
           /* 대시보드 EST 카드: 담당자별 매출요약의 EST 계열과 동일한 색상 */
@@ -6386,6 +7215,28 @@ export default function SalesReportClient() {
             border-color: #f2d675 !important;
             background: #fffdf2 !important;
             box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06) !important;
+          }
+
+          .sales-report-root[data-table-density="compact"] table th,
+          .sales-report-root[data-table-density="compact"] table td { padding-top: 4px !important; padding-bottom: 4px !important; }
+          .sales-report-root[data-table-density="roomy"] table th,
+          .sales-report-root[data-table-density="roomy"] table td { padding-top: 11px !important; padding-bottom: 11px !important; }
+          .sales-report-root[data-table-border="thin"] table th,
+          .sales-report-root[data-table-border="thin"] table td { border-width: 1px !important; }
+          .sales-report-root[data-table-border="thick"] table th,
+          .sales-report-root[data-table-border="thick"] table td { border-width: 2px !important; }
+          /* 상단 정보바는 사용자의 본문 글씨 설정과 분리해 11pt로 고정합니다. */
+          .sales-report-root .desktop-info-header,
+          .sales-report-root .desktop-info-header * { font-size: 11pt !important; }
+          /* 사용자가 선택한 pt는 PC 본문/표/입력 컨트롤에만 적용합니다. */
+          @media (min-width: 768px) {
+            .sales-report-root > section table th,
+            .sales-report-root > section table td,
+            .sales-report-root > section input,
+            .sales-report-root > section select,
+            .sales-report-root > section textarea,
+            .sales-report-root > section button:not(.text-lg):not(.text-xl),
+            .sales-report-root > section label { font-size: var(--body-font-pt, 9pt) !important; }
           }
 
           @media (min-width: 768px) {
@@ -6439,6 +7290,11 @@ export default function SalesReportClient() {
             .sales-report-root [class*="h-[clamp(300px"] {
               height: max(420px, calc(100dvh - 385px)) !important;
               max-height: none !important;
+            }
+            .sales-report-root[data-active="품목분석"] .item-profit-scroll {
+              height: max(500px, calc(100dvh - 305px)) !important;
+              max-height: none !important;
+              overflow-x: auto !important;
             }
             .sales-report-root[data-active="EST 입력"] .overflow-y-auto,
             .sales-report-root[data-active="대시보드"] .overflow-auto,
@@ -6747,6 +7603,15 @@ export default function SalesReportClient() {
             .sales-report-root > section {
               padding-bottom: calc(5.25rem + env(safe-area-inset-bottom)) !important;
             }
+            @keyframes ablabMobileSplash {
+              0% { opacity: 0; transform: scale(0.965); }
+              16% { opacity: 1; transform: scale(1); }
+              76% { opacity: 1; transform: scale(1); }
+              100% { opacity: 0; transform: scale(1.02); }
+            }
+            .sales-report-root .mobile-brand-splash-logo {
+              animation: ablabMobileSplash 1.4s ease-in-out forwards;
+            }
             .sales-report-root .mobile-app-header {
               padding-top: env(safe-area-inset-top);
             }
@@ -6811,7 +7676,7 @@ export default function SalesReportClient() {
             timeGone={tg}
           />
         )}
-        {!isMobile && active !== "EST 입력" && (
+        {!isMobile && active !== "EST 입력" && active !== "월초관리" && (
         <div
           className={
             active === "대시보드"
@@ -6821,103 +7686,38 @@ export default function SalesReportClient() {
                 : "mb-4 space-y-3 rounded-2xl border border-gray-200 bg-white p-4 shadow-sm"
           }
         >
-          {active !== "대시보드" && active !== "EST 입력" && (
-          <div
-            className={
-              ["매출현황", "거래처별 상세", "품목분석"].includes(active)
-                ? "bg-white px-0 py-0"
-                : "rounded-2xl border border-gray-200 bg-slate-50 p-3 shadow-sm"
-            }
-          >
-            <div className="report-controls flex flex-wrap items-end gap-2">
-              <label className="w-[135px] text-[12px] font-semibold text-slate-600">
-                기준년월
-                <input
-                  type="month"
-                  value={dashMonth}
-                  onChange={(e) => setDashMonth(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white/80 px-2 py-1.5 text-sm font-semibold outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-                />
-              </label>
-              <label className="w-[145px] text-[12px] font-semibold text-slate-600">
-                기준일
-                <input
-                  type="date"
-                  value={dashDate}
-                  min={monthStart(dashMonth)}
-                  max={monthEnd(dashMonth)}
-                  onChange={(e) => setDashDate(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white/80 px-2 py-1.5 text-sm font-semibold outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-                />
-              </label>
-              <HeaderMetricInfo
-                title="TIME GONE"
-                value={pct(tg.timeGoneRate)}
-              />
-              <HeaderTimeInfo title="총일수" value={tg.totalDays} />
-              <HeaderTimeInfo title="진행일수" value={tg.progressedDays} />
-              <HeaderTimeInfo title="잔여일수" value={tg.remainingDays} />
-              {active === "EST 입력" && !estEntryOpen && estHeaderSummary && (
-                <div className="est-header-summary ml-auto rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-right text-[12px] font-extrabold text-slate-800 shadow-sm">
-                  <div className="mb-0.5 text-[10px] text-orange-700">{estHeaderSummary.manager}</div>
-                  <span>매장 EST 합계 : {won(estHeaderSummary.storeEst)}</span>
-                  <span className="mx-2 text-slate-400">/</span>
-                  <span>비매장 EST 합계 : {won(estHeaderSummary.nonStoreEst)}</span>
-                  <span className="mx-2 text-slate-400">|</span>
-                  <span>Target 합계 : {won(estHeaderSummary.targetTotal)}</span>
-                </div>
-              )}
-              {!isMobile && active === "매출현황" && (
-                <SalesTargetHeaderKpi
-                  stores={stores}
-                  sales={sales}
-                  targets={targets}
-                  ests={ests}
-                  month={dashMonth}
-                  date={dashDate}
-                />
-              )}
-            </div>
-          </div>
-          )}
-
           {!isMobile && active === "대시보드" && (
             <DashboardTopKpis
               stores={stores}
-              sales={sales}
+              sales={displaySales}
               targets={targets}
-              ests={ests}
-              setEsts={setEsts}
+              ests={linkedEsts}
+              setEsts={setLinkedEsts}
               isAdmin={isAdmin}
               itemCosts={itemCosts}
               month={dashMonth}
               date={dashDate}
               timeGone={tg}
+              managerConfigs={managerConfigs}
             />
           )}
         </div>
         )}
 
         {!isMobile && active === "EST 입력" && (
-          <div className={`mb-3 flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs font-extrabold ${estEntryOpen ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-700"}`}>
-            <div>
-              <span>{estEntryOpen ? "🔓" : "🔒"} {estAccessStatusText(dashMonth, estAccessConfig, estNowMs)}</span>
-              <span className="ml-2 font-semibold opacity-75">기본 입력 {estAccessConfig.startDay}일~{estAccessConfig.endDay}일 · 자동잠금 {estAccessConfig.lockDay}일 {String(estAccessConfig.lockHour).padStart(2, "0")}:{String(estAccessConfig.lockMinute).padStart(2, "0")}</span>
-            </div>
-            {isAdmin && <button type="button" onClick={() => setEstSettingsOpen(true)} className="rounded-lg border border-current bg-white/70 px-3 py-1.5 text-[11px] font-extrabold">EST 권한 설정</button>}
-          </div>
-        )}
-
-        {!isMobile && active === "EST 입력" && (
           <EstQuickEntry
             stores={stores}
+            codeMappings={codeMappings}
+            totalStoreMasterCodes={totalStoreMasterCodes}
             setStores={setStores}
-            sales={sales}
-            ests={ests}
-            setEsts={setEsts}
+            sales={displaySales}
+            ests={linkedEsts}
+            setEsts={setLinkedEsts}
             targets={targets}
             setTargets={setTargets}
             month={dashMonth}
+            date={dashDate}
+            timeGone={tg}
             canEditManager={(manager) => isEstEntryPeriodOpen(dashMonth, estAccessConfig, estNowMs, manager)}
             isAdmin={isAdmin}
             managerConfigs={managerConfigs}
@@ -6929,31 +7729,38 @@ export default function SalesReportClient() {
         {!isMobile && active === "대시보드" && (
           <Dashboard
             stores={stores}
-            sales={sales}
+            sales={displaySales}
             targets={targets}
-            ests={ests}
+            ests={linkedEsts}
             month={dashMonth}
             date={dashDate}
             timeGone={tg}
             codeMappings={codeMappings}
+            setCodeMappings={setCodeMappings}
+            totalStoreMasterCodes={totalStoreMasterCodes}
+            managerConfigs={managerConfigs}
+            isAdmin={isAdmin}
+            setTargets={setTargets}
           />
         )}
         {!isMobile && active === "매출현황" && (
           <SalesStatus
             stores={stores}
-            sales={sales}
+            sales={displaySales}
             targets={targets}
-            ests={ests}
+            ests={linkedEsts}
             month={dashMonth}
             date={dashDate}
             timeGone={tg}
             codeMappings={codeMappings}
+            setCodeMappings={setCodeMappings}
+            managerConfigs={managerConfigs}
           />
         )}
         {!isMobile && active === "거래처별 상세" && (
           <ItemAnalysis
             stores={stores}
-            sales={sales}
+            sales={displaySales}
             month={dashMonth}
             date={dashDate}
             pageTitle="거래처별 상세"
@@ -6962,7 +7769,7 @@ export default function SalesReportClient() {
         {!isMobile && active === "품목분석" && (
           <ItemShipmentAnalysis
             stores={stores}
-            sales={sales}
+            sales={displaySales}
             itemMasters={itemMasters}
             month={dashMonth}
             date={dashDate}
@@ -6977,14 +7784,16 @@ export default function SalesReportClient() {
             salesActions={salesActions}
             targets={targets}
             setTargets={setTargets}
-            ests={ests}
-            setEsts={setEsts}
+            ests={linkedEsts}
+            setEsts={setLinkedEsts}
             month={dashMonth}
             date={dashDate}
             timeConfigs={timeConfigs}
             setTimeConfigs={setTimeConfigs}
             codeMappings={codeMappings}
             setCodeMappings={setCodeMappings}
+            totalStoreMasterCodes={totalStoreMasterCodes}
+            setTotalStoreMasterCodes={setTotalStoreMasterCodes}
             itemMasters={itemMasters}
             setItemMasters={setItemMasters}
             managerConfigs={managerConfigs}
@@ -7015,9 +7824,9 @@ export default function SalesReportClient() {
         {isMobile && active === "대시보드" && (
           <MobileDashboard
             stores={stores}
-            sales={sales}
+            sales={displaySales}
             targets={targets}
-            ests={ests}
+            ests={linkedEsts}
             month={dashMonth}
             date={dashDate}
           />
@@ -7025,20 +7834,31 @@ export default function SalesReportClient() {
         {isMobile && active === "매출현황" && (
           <MobileSalesStatus
             stores={stores}
-            sales={sales}
-            ests={ests}
+            sales={displaySales}
+            ests={linkedEsts}
+            month={dashMonth}
+            date={dashDate}
+            managerConfigs={managerConfigs}
+          />
+        )}
+        {isMobile && active === "품목현황" && (
+          <MobileItemStatus
+            sales={displaySales}
             month={dashMonth}
             date={dashDate}
           />
         )}
       </section>
       {isMobile && (
-        <nav className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-[100] grid grid-cols-2 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur">
+        <nav className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-[100] grid grid-cols-3 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur">
           <button type="button" onClick={() => setActive("대시보드")} className={`flex h-[58px] flex-col items-center justify-center gap-0.5 text-[9px] font-black ${active === "대시보드" ? "text-blue-600" : "text-slate-500"}`}>
             <span className="text-[18px]">◔</span><span>대시보드</span>
           </button>
           <button type="button" onClick={() => setActive("매출현황")} className={`flex h-[58px] flex-col items-center justify-center gap-0.5 text-[9px] font-black ${active === "매출현황" ? "text-blue-600" : "text-slate-500"}`}>
             <span className="text-[18px]">▤</span><span>매출현황</span>
+          </button>
+          <button type="button" onClick={() => setActive("품목현황")} className={`flex h-[58px] flex-col items-center justify-center gap-0.5 text-[9px] font-black ${active === "품목현황" ? "text-blue-600" : "text-slate-500"}`}>
+            <span className="text-[18px]">◇</span><span>품목현황</span>
           </button>
         </nav>
       )}
@@ -7137,9 +7957,9 @@ function MobileDashboard({
       (row) => row.period === "current" && inRange(row.saleDate, monthStart(month), monthEnd(month)),
     );
     const currentRows = allMonthRows.filter((row) => row.saleDate <= date);
-    const { storeTarget, nonStoreTarget, storeEst, nonStoreEst } = metricsByStoreType(stores, targets, ests, month);
+    const { storeTarget, nonStoreTarget, totalEst } = metricsByStoreType(stores, targets, ests, month);
     const target = storeTarget + nonStoreTarget;
-    const est = storeEst + nonStoreEst;
+    const est = totalEst;
     const fullMonthSales = sum(allMonthRows, "salesAmount");
     const currentSales = sum(currentRows, "salesAmount");
     const profit = sum(currentRows, "profitAmount");
@@ -7288,12 +8108,14 @@ function MobileSalesStatus({
   ests,
   month,
   date,
+  managerConfigs,
 }: {
   stores: Store[];
   sales: SalesRecord[];
   ests: EstRecord[];
   month: string;
   date: string;
+  managerConfigs: ManagerConfig[];
 }) {
   const [search, setSearch] = useState("");
   const [manager, setManager] = useState("전체");
@@ -7330,8 +8152,8 @@ function MobileSalesStatus({
       const item = map.get(key) || {
         code: row.storeCode,
         name: row.storeName,
-        manager: store?.manager || row.manager || "미지정",
-        channel: store?.storeType || row.storeType || "-",
+        manager: normalizeManagerCode(row.manager || store?.manager) || "미지정",
+        channel: row.storeType || (row.channel === "매장" || row.channel === "비매장" ? row.channel : "") || store?.storeType || "-",
         fullMonthSales: 0,
         currentSales: 0,
         profitAmount: 0,
@@ -7366,8 +8188,31 @@ function MobileSalesStatus({
       .sort((a, b) => b.currentSales - a.currentSales);
   }, [allRows, search, manager, newOnly, orderAge, date]);
 
-  const managers = useMemo(() => Array.from(new Set(stores.map((row) => row.manager).filter(Boolean))).sort(), [stores]);
+  const managers = useMemo(() => {
+    const configured = (managerConfigs || [])
+      .filter((config) => config.active !== false)
+      .slice()
+      .sort((a, b) => a.order - b.order)
+      .map((config) => normalizeManagerCode(config.name))
+      .filter(Boolean);
+    return ["미지정", ...Array.from(new Set(configured))];
+  }, [managerConfigs]);
   const selectedRow = allRows.find((row) => (row.code || row.name) === selected) || null;
+  const selectedDetails = useMemo(() => {
+    if (!selectedRow) return [];
+    return sales
+      .filter((row) => {
+        if (row.period !== "current") return false;
+        if (!inRange(row.saleDate, monthStart(month), date)) return false;
+        if (selectedRow.code) return norm(row.storeCode) === norm(selectedRow.code);
+        return normalizeStoreNameKey(row.storeName) === normalizeStoreNameKey(selectedRow.name);
+      })
+      .slice()
+      .sort((a, b) =>
+        a.saleDate.localeCompare(b.saleDate) ||
+        a.itemName.localeCompare(b.itemName, "ko-KR"),
+      );
+  }, [sales, selectedRow, month, date]);
 
   const orderStatus = (lastOrder: string) => {
     if (!lastOrder) return { label: "발주 없음", cls: "bg-slate-100 text-slate-500" };
@@ -7454,22 +8299,58 @@ function MobileSalesStatus({
         const profitRate = selectedRow.currentSales ? (selectedRow.profitAmount / selectedRow.currentSales) * 100 : 0;
         return (
           <div className="fixed inset-0 z-[120] bg-slate-900/20" onMouseDown={() => setSelected(null)}>
-            <div className="absolute inset-x-0 bottom-0 rounded-t-[24px] border border-slate-200 bg-white px-3 pb-[calc(12px+env(safe-area-inset-bottom))] pt-2 shadow-2xl" onMouseDown={(event) => event.stopPropagation()}>
-              <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-slate-300" />
-              <div className="flex items-center gap-2">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-[16px]">▥</div>
-                <h3 className="min-w-0 flex-1 truncate text-[15px] font-black text-slate-900">{selectedRow.name}</h3>
-                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[7px] font-black text-slate-600">{selectedRow.manager}</span>
-                <span className={`rounded-full px-2 py-0.5 text-[7px] font-black ${selectedRow.channel === "매장" ? "bg-blue-50 text-blue-600" : "bg-orange-50 text-orange-500"}`}>{selectedRow.channel}</span>
-                <button type="button" onClick={() => setSelected(null)} className="ml-auto text-[22px] leading-none text-slate-500">×</button>
+            <div
+              className="absolute inset-x-0 bottom-[calc(58px+env(safe-area-inset-bottom))] flex h-[68vh] max-h-[68vh] flex-col overflow-hidden rounded-t-[24px] border border-slate-200 bg-white shadow-2xl"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <div className="shrink-0 px-3 pt-2">
+                <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-slate-300" />
+                <div className="flex items-center gap-2">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-[16px]">▥</div>
+                  <h3 className="min-w-0 flex-1 truncate text-[15px] font-black text-slate-900">{selectedRow.name}</h3>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[7px] font-black text-slate-600">{selectedRow.manager}</span>
+                  <span className={`rounded-full px-2 py-0.5 text-[7px] font-black ${selectedRow.channel === "매장" ? "bg-blue-50 text-blue-600" : "bg-orange-50 text-orange-500"}`}>{selectedRow.channel}</span>
+                  <button type="button" onClick={() => setSelected(null)} className="ml-auto text-[22px] leading-none text-slate-500">×</button>
+                </div>
+                <div className="mt-3 grid grid-cols-4 gap-1.5">
+                  <MobileDetailMetric title="당월 전체 매출" value={`${won(selectedRow.fullMonthSales)}원`} sub="" />
+                  <MobileDetailMetric title="당일까지 매출" value={`${won(selectedRow.currentSales)}원`} sub={selectedRow.fullMonthSales ? `달성률 ${pct((selectedRow.currentSales / selectedRow.fullMonthSales) * 100)}` : "달성률 -"} tone="blue" progress={selectedRow.fullMonthSales ? (selectedRow.currentSales / selectedRow.fullMonthSales) * 100 : 0} />
+                  <MobileDetailMetric title="Time Gone 대비 EST 진척률" value={selectedRow.est ? pct(estRate) : "-"} sub="" tone="purple" progress={estRate} />
+                  <MobileDetailMetric
+                    title="이익금액 / 이익률"
+                    value={`${won(selectedRow.profitAmount)}원`}
+                    sub={`${profitAlertPrefix("salesStatus", profitRate, selectedRow.channel)}${pct(profitRate)}`}
+                    tone="orange"
+                    progress={profitRate}
+                    alertClass={profitAlertClass("salesStatus", profitRate, selectedRow.channel)}
+                  />
+                </div>
               </div>
-              <div className="mt-3 grid grid-cols-4 gap-1.5">
-                <MobileDetailMetric title="당월 전체 매출" value={`${won(selectedRow.fullMonthSales)}원`} sub="" />
-                <MobileDetailMetric title="당일까지 매출" value={`${won(selectedRow.currentSales)}원`} sub={selectedRow.fullMonthSales ? `달성률 ${pct((selectedRow.currentSales / selectedRow.fullMonthSales) * 100)}` : "달성률 -"} tone="blue" progress={selectedRow.fullMonthSales ? (selectedRow.currentSales / selectedRow.fullMonthSales) * 100 : 0} />
-                <MobileDetailMetric title="Time Gone 대비 EST 진척률" value={selectedRow.est ? pct(estRate) : "-"} sub="" tone="purple" progress={estRate} />
-                <MobileDetailMetric title="이익금액 / 이익률" value={`${won(selectedRow.profitAmount)}원`} sub={pct(profitRate)} tone="orange" progress={profitRate} />
+
+              <div className="mt-3 flex min-h-0 flex-1 flex-col border-t border-slate-100 px-3 pt-2">
+                <div className="mb-2 flex shrink-0 items-center justify-between">
+                  <div className="text-[9px] font-black text-slate-700">출고내역</div>
+                  <div className="text-[7px] font-bold text-slate-400">{month.slice(5, 7)}/01 ~ {date.slice(5)}</div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-xl border border-slate-100 pb-[calc(24px+env(safe-area-inset-bottom))] [-webkit-overflow-scrolling:touch]">
+                  <div className="sticky top-0 z-10 grid grid-cols-[.72fr_1.65fr_.5fr_.72fr_.9fr] gap-1 bg-slate-50 px-2 py-2 text-[7px] font-black text-slate-500">
+                    <span>일자</span><span>품목명</span><span className="text-right">수량</span><span className="text-right">단가</span><span className="text-right">매출</span>
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {selectedDetails.map((row) => (
+                      <div key={row.id} className="grid grid-cols-[.72fr_1.65fr_.5fr_.72fr_.9fr] items-center gap-1 px-2 py-2 text-[7.5px] text-slate-700">
+                        <span className="whitespace-nowrap font-bold">{row.saleDate.slice(5)}</span>
+                        <span className="truncate font-bold text-slate-900">{row.itemName || row.itemCode || "-"}</span>
+                        <span className="text-right">{won(row.quantity)}</span>
+                        <span className="text-right">{won(row.saleUnitPrice)}</span>
+                        <span className="text-right font-black">{won(row.salesAmount)}</span>
+                      </div>
+                    ))}
+                    {!selectedDetails.length && <div className="py-8 text-center text-[9px] text-slate-400">기준일까지 출고 내역이 없습니다.</div>}
+                    <div className="h-6" aria-hidden="true" />
+                  </div>
+                </div>
               </div>
-              <button type="button" className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-blue-50 text-[11px] font-black text-blue-900">▣ 거래처 상세 보기 <span>›</span></button>
             </div>
           </div>
         );
@@ -7478,10 +8359,171 @@ function MobileSalesStatus({
   );
 }
 
-function MobileDetailMetric({ title, value, sub, tone, progress }: { title: string; value: string; sub: string; tone?: "blue" | "purple" | "orange"; progress?: number }) {
+
+function MobileItemStatus({
+  sales,
+  month,
+  date,
+}: {
+  sales: SalesRecord[];
+  month: string;
+  date: string;
+}) {
+  const [search, setSearch] = useState("");
+  const [selectedItem, setSelectedItem] = useState<string | null>(null);
+
+  const monthRows = useMemo(
+    () => sales.filter((row) => row.period === "current" && inRange(row.saleDate, monthStart(month), monthEnd(month))),
+    [sales, month],
+  );
+
+  const itemRows = useMemo(() => {
+    const map = new Map<string, {
+      key: string;
+      itemCode: string;
+      itemName: string;
+      currentSales: number;
+      fullMonthSales: number;
+      profitAmount: number;
+      quantity: number;
+      orderCount: number;
+    }>();
+
+    monthRows.forEach((row) => {
+      const key = norm(row.itemCode) || norm(row.itemName);
+      if (!key) return;
+      const item = map.get(key) || {
+        key,
+        itemCode: norm(row.itemCode),
+        itemName: norm(row.itemName) || norm(row.itemCode) || "미지정 품목",
+        currentSales: 0,
+        fullMonthSales: 0,
+        profitAmount: 0,
+        quantity: 0,
+        orderCount: 0,
+      };
+      item.fullMonthSales += Number(row.salesAmount || 0);
+      if (row.saleDate <= date) {
+        item.currentSales += Number(row.salesAmount || 0);
+        item.profitAmount += Number(row.profitAmount || 0);
+        item.quantity += Number(row.quantity || 0);
+        item.orderCount += 1;
+      }
+      map.set(key, item);
+    });
+
+    return Array.from(map.values())
+      .filter((row) => mobileStoreSearchMatches(`${row.itemName} ${row.itemCode}`, search))
+      .sort((a, b) => b.currentSales - a.currentSales || a.itemName.localeCompare(b.itemName, "ko-KR"));
+  }, [monthRows, date, search]);
+
+  const selected = itemRows.find((row) => row.key === selectedItem) || null;
+  const selectedDetails = useMemo(() => {
+    if (!selectedItem) return [];
+    return monthRows
+      .filter((row) => (norm(row.itemCode) || norm(row.itemName)) === selectedItem && row.saleDate <= date)
+      .slice()
+      .sort((a, b) => b.saleDate.localeCompare(a.saleDate) || a.storeName.localeCompare(b.storeName, "ko-KR"));
+  }, [monthRows, selectedItem, date]);
+
+  return (
+    <div className="mobile-item-view pb-24">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div>
+          <h2 className="text-[14px] font-black text-slate-900">품목현황</h2>
+          <p className="mt-0.5 text-[8px] font-semibold text-slate-400">당월 품목별 출고 및 매출 현황</p>
+        </div>
+        <span className="rounded-full bg-blue-50 px-2 py-1 text-[8px] font-black text-blue-600">{itemRows.length}개 품목</span>
+      </div>
+
+      <div className="relative mb-2">
+        <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[13px] text-slate-400">⌕</span>
+        <input
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="품목명/품목코드 검색 · 초성 가능"
+          className="h-9 w-full rounded-xl border border-slate-200 bg-white pl-8 pr-9 text-[10.5px] font-bold text-slate-800 outline-none transition placeholder:font-semibold placeholder:text-slate-400 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+          aria-label="품목 검색"
+          autoComplete="off"
+        />
+        {search && (
+          <button type="button" onClick={() => setSearch("")} className="absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full text-[12px] font-black text-slate-400 hover:bg-slate-100" aria-label="검색어 지우기">×</button>
+        )}
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-slate-100 bg-white shadow-sm">
+        <div className="grid grid-cols-[1.6fr_.8fr_.9fr_12px] items-center gap-1 bg-slate-50 px-2 py-2 text-[7.5px] font-black text-slate-600">
+          <span>품목명</span><span className="text-right">수량</span><span className="text-right text-blue-600">당일까지 매출</span><span />
+        </div>
+        <div className="divide-y divide-slate-100">
+          {itemRows.map((row) => (
+            <button key={row.key} type="button" onClick={() => setSelectedItem(row.key)} className="grid w-full grid-cols-[1.6fr_.8fr_.9fr_12px] items-center gap-1 px-2 py-2.5 text-left hover:bg-slate-50">
+              <span className="min-w-0">
+                <span className="block truncate text-[10px] font-black text-slate-900">{row.itemName}</span>
+                <span className="mt-0.5 block truncate text-[7px] font-semibold text-slate-400">{row.itemCode || "-"}</span>
+              </span>
+              <span className="text-right text-[9px] font-bold text-slate-700">{won(row.quantity)}</span>
+              <span className="text-right text-[9px] font-black text-slate-900">{won(row.currentSales)}원</span>
+              <span className="text-[13px] text-slate-400">›</span>
+            </button>
+          ))}
+          {!itemRows.length && <div className="py-12 text-center text-xs text-slate-400">조건에 맞는 품목이 없습니다.</div>}
+        </div>
+      </div>
+
+      {selected && (
+        <div className="fixed inset-0 z-[120] bg-slate-900/20" onMouseDown={() => setSelectedItem(null)}>
+          <div className="absolute inset-x-0 bottom-[calc(58px+env(safe-area-inset-bottom))] flex h-[76vh] max-h-[76vh] flex-col overflow-hidden rounded-t-[24px] border border-slate-200 bg-white shadow-2xl" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="shrink-0 px-3 pt-2">
+              <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-slate-300" />
+              <div className="flex items-center gap-2">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-[16px]">◇</div>
+                <div className="min-w-0 flex-1">
+                  <h3 className="truncate text-[14px] font-black text-slate-900">{selected.itemName}</h3>
+                  <div className="mt-0.5 text-[8px] font-semibold text-slate-400">{selected.itemCode || "-"}</div>
+                </div>
+                <button type="button" onClick={() => setSelectedItem(null)} className="text-[22px] leading-none text-slate-500">×</button>
+              </div>
+
+              <div className="mt-3 grid grid-cols-3 gap-1.5">
+                <MobileDetailMetric title="당일까지 매출" value={`${won(selected.currentSales)}원`} sub="" tone="blue" />
+                <MobileDetailMetric title="당월 전체 매출" value={`${won(selected.fullMonthSales)}원`} sub="" />
+                <MobileDetailMetric title="이익금액" value={`${won(selected.profitAmount)}원`} sub={selected.currentSales ? `이익률 ${pct((selected.profitAmount / selected.currentSales) * 100)}` : "이익률 -"} tone="orange" />
+              </div>
+            </div>
+
+            <div className="mt-3 flex min-h-0 flex-1 flex-col border-t border-slate-100 px-3 pt-2">
+              <div className="mb-2 shrink-0 text-[9px] font-black text-slate-700">출고 상세</div>
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-xl border border-slate-100 pb-[calc(24px+env(safe-area-inset-bottom))] [-webkit-overflow-scrolling:touch]">
+                <div className="sticky top-0 z-10 grid grid-cols-[.85fr_1.5fr_.55fr_.8fr_.9fr] gap-1 bg-slate-50 px-2 py-2 text-[7px] font-black text-slate-500">
+                  <span>출고일자</span><span>거래처</span><span className="text-right">수량</span><span className="text-right">단가</span><span className="text-right">매출</span>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {selectedDetails.map((row) => (
+                    <div key={row.id} className="grid grid-cols-[.85fr_1.5fr_.55fr_.8fr_.9fr] items-center gap-1 px-2 py-2 text-[7.5px] text-slate-700">
+                      <span className="whitespace-nowrap font-bold">{row.saleDate.slice(5)}</span>
+                      <span className="truncate font-bold text-slate-900">{row.storeName}</span>
+                      <span className="text-right">{won(row.quantity)}</span>
+                      <span className="text-right">{won(row.saleUnitPrice)}</span>
+                      <span className="text-right font-black">{won(row.salesAmount)}</span>
+                    </div>
+                  ))}
+                  {!selectedDetails.length && <div className="py-8 text-center text-[9px] text-slate-400">기준일까지 출고 내역이 없습니다.</div>}
+                  <div className="h-6" aria-hidden="true" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MobileDetailMetric({ title, value, sub, tone, progress, alertClass = "" }: { title: string; value: string; sub: string; tone?: "blue" | "purple" | "orange"; progress?: number; alertClass?: string }) {
   const bar = tone === "purple" ? "bg-purple-600" : tone === "orange" ? "bg-orange-500" : "bg-blue-600";
   return (
-    <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-2">
+    <div className={`min-w-0 rounded-xl border border-slate-200 bg-white p-2 ${alertClass}`}>
       <div className="min-h-[24px] text-[7px] font-bold leading-tight text-slate-500">{title}</div>
       <div className="mt-1 break-all text-[11px] font-black leading-tight text-slate-900">{value}</div>
       {sub && <div className="mt-1 text-[7px] font-black text-slate-600">{sub}</div>}
@@ -7601,8 +8643,136 @@ function BrandEstProgress({
   );
 }
 
+// 사업자번호/거래처코드의 하이픈, 공백 등 표기 차이를 동일한 코드로 비교합니다.
+// 거래처명만 동일하다는 이유로 서로 다른 번호를 병합하지는 않습니다.
+function estCodeKey(value: unknown): string {
+  const code = norm(value).trim();
+  const compact = code.replace(/[\s-]/g, "");
+  return /^\d+$/.test(compact) ? compact : code;
+}
+
+function estStoreByCode(stores: Store[]): Map<string, Store> {
+  const byCode = new Map<string, Store>();
+  stores.forEach((store) => {
+    const key = estCodeKey(store.code);
+    if (key) byCode.set(key, store);
+  });
+  return byCode;
+}
+
+// 월초관리에서 실제 이관을 확정한 코드만 매출/EST 공통 연결에 사용합니다.
+// 전년동월 비교용으로 단순 등록한 기록은 확정된 코드 변경이 아닙니다.
+function isConfirmedStoreCodeMigration(mapping: StoreCodeMapping) {
+  const memo = norm(mapping.memo);
+  return memo.includes("매출 이관 완료") || memo.includes("코드 연결 확정");
+}
+
+// EST 입력 화면과 대시보드가 반드시 같은 거래처 명단/분류를 사용합니다.
+// 월초관리 기준정보를 대시보드에서 별도로 재집계하지 않습니다.
+// 매출 이관 완료로 기록된 코드에 한해서 이전 EST를 현재 거래처코드로 연결합니다.
+// 조회 시에는 합계만 통합하고, 실제 D1 EST 원본은 임의로 삭제하지 않습니다.
+function reconcileMigratedEsts(ests: EstRecord[], mappings: StoreCodeMapping[], stores: Store[]): EstRecord[] {
+  const currentByCode = estStoreByCode(stores);
+  const completed = new Map<string, string>();
+  mappings.forEach((mapping) => {
+    const oldCode = estCodeKey(mapping.oldCode);
+    const currentCode = estCodeKey(mapping.currentCode);
+    if (isConfirmedStoreCodeMigration(mapping) && oldCode && currentCode && oldCode !== currentCode) {
+      completed.set(oldCode, currentCode);
+    }
+  });
+  const resolve = (input: string) => {
+    let code = estCodeKey(input);
+    const visited = new Set<string>();
+    while (completed.has(code) && !visited.has(code)) {
+      visited.add(code);
+      code = completed.get(code)!;
+    }
+    return code;
+  };
+  const totals = new Map<string, EstRecord>();
+  ests.forEach((row) => {
+    const code = resolve(row.storeCode);
+    const key = `${row.month}\u0000${code}`;
+    const currentName = currentByCode.get(code)?.name;
+    const prev = totals.get(key);
+    if (prev) {
+      prev.amount += Number(row.amount || 0);
+      if (currentName) prev.storeName = currentName;
+    } else {
+      totals.set(key, { ...row, storeCode: code, storeName: currentName || row.storeName,
+        amount: Number(row.amount || 0) });
+    }
+  });
+  return Array.from(totals.values());
+}
+
+function getEstEntryStores(stores: Store[], sales: SalesRecord[], month: string,
+  codeMappings: StoreCodeMapping[], totalStoreMasterCodes: string[], ests: EstRecord[]): Store[] {
+    const byCode = estStoreByCode(stores);
+    const retiredCodes = new Set(
+      codeMappings
+        // 매출 이관을 실제로 완료한 코드만 EST 목록에서 제외합니다.
+        // 단순 코드 변경 매핑만 등록한 상태라면 이전 코드의 미이관 매출을 숨기지 않습니다.
+        .filter((mapping) =>
+          isConfirmedStoreCodeMigration(mapping) &&
+          norm(mapping.oldCode) &&
+          norm(mapping.currentCode) &&
+          norm(mapping.oldCode) !== norm(mapping.currentCode),
+        )
+        .map((mapping) => estCodeKey(mapping.oldCode)),
+    );
+    const allowedCodes = new Set(totalStoreMasterCodes.map((code) => estCodeKey(code)).filter(Boolean));
+    const candidateRows = sales
+      .filter((row) => {
+        if (row.period === "current") {
+          return row.refMonth === month || row.refMonth === previousMonth(month);
+        }
+        return (row.period === "prevMonth" || row.period === "prevYear") && row.refMonth === month;
+      })
+      .sort((left, right) => {
+        const priority = (row: SalesRecord) => row.period === "current" && row.refMonth === month ? 3 : row.period === "prevMonth" || (row.period === "current" && row.refMonth === previousMonth(month)) ? 2 : 1;
+        return priority(right) - priority(left) || right.saleDate.localeCompare(left.saleDate);
+      });
+    for (const row of candidateRows) {
+      const code = estCodeKey(row.storeCode);
+      if (!code || byCode.has(code) || retiredCodes.has(code)) continue;
+      // 총 거래처 리스트의 코드 목록이 있으면 구 코드나 이미 삭제된 거래처를 되살리지 않습니다.
+      if (allowedCodes.size > 0 && !allowedCodes.has(code)) continue;
+      const manager = normalizeManagerCode(row.manager);
+      // 담당자나 거래처명을 확인할 수 없는 원본 행은 임의로 EST 담당자를 지정하지 않습니다.
+      if (!manager || !norm(row.storeName)) continue;
+      const activePeriod = row.period !== "prevYear";
+      const storeType = norm(row.storeType) || (row.channel === "매장" || row.channel === "비매장" ? row.channel : "비매장");
+      byCode.set(code, {
+        code,
+        name: byCode.get(code)?.name || row.storeName,
+        manager,
+        storeType,
+        channel: norm(row.channel) || storeType,
+        brand: displayBrand(row.brand || row.storeName),
+        status: activePeriod ? "거래중" : "거래종료",
+      });
+    }
+    // 재벌치킨: 월초관리에는 SY/비매장으로 등록됐지만 EST 조회용 stores에
+    // 누락된 운영 사례를 보완합니다. EST 원본의 월별 금액이나 매출을 변경하지 않습니다.
+    // 코드와 거래처명이 모두 일치하는 실제 EST 레코드에 한해서만 적용합니다.
+    const jaebeolCode = "6465001377";
+    const hasJaebeolEst = ests.some((row) =>
+      row.month === month && estCodeKey(row.storeCode) === jaebeolCode && norm(row.storeName) === "재벌치킨");
+    if (hasJaebeolEst && !byCode.has(jaebeolCode) && !retiredCodes.has(jaebeolCode)) {
+      byCode.set(jaebeolCode, {
+        code: jaebeolCode, name: "재벌치킨", manager: "SY", storeType: "비매장",
+        channel: "비매장", brand: "재벌치킨", status: "거래중",
+      });
+    }
+    return Array.from(byCode.values()).filter((store) => !retiredCodes.has(estCodeKey(store.code)));
+}
+
 function EstQuickEntry({
   stores,
+  codeMappings,
+  totalStoreMasterCodes,
   setStores,
   sales,
   ests,
@@ -7610,6 +8780,8 @@ function EstQuickEntry({
   targets,
   setTargets,
   month,
+  date,
+  timeGone,
   canEditManager,
   isAdmin,
   managerConfigs,
@@ -7618,6 +8790,8 @@ function EstQuickEntry({
   onSummaryChange,
 }: {
   stores: Store[];
+  codeMappings: StoreCodeMapping[];
+  totalStoreMasterCodes: string[];
   setStores: (v: Store[]) => void;
   sales: SalesRecord[];
   ests: EstRecord[];
@@ -7625,6 +8799,8 @@ function EstQuickEntry({
   targets: TargetRecord[];
   setTargets: React.Dispatch<React.SetStateAction<TargetRecord[]>>;
   month: string;
+  date: string;
+  timeGone: ReturnType<typeof getTimeGone>;
   canEditManager: (manager: string) => boolean;
   isAdmin: boolean;
   managerConfigs: ManagerConfig[];
@@ -7640,6 +8816,11 @@ function EstQuickEntry({
       .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, "ko-KR")),
     [managerConfigs],
   );
+  // EST 화면의 거래처 명단만 보완합니다. 매출/EST 원본과 저장 마스터는 변경하지 않습니다.
+  // 월초관리의 총 거래처 리스트가 매출 자료에서 발견하는 업체도 EST에서 보이게 합니다.
+  const estListingStores = useMemo(() =>
+    getEstEntryStores(stores, sales, month, codeMappings, totalStoreMasterCodes, ests),
+    [stores, sales, month, codeMappings, totalStoreMasterCodes, ests]);
   const [selectedManager, setSelectedManager] = useState<Manager>("");
   const [newStoreType, setNewStoreType] = useState<StoreType>("매장");
   const [newStoreName, setNewStoreName] = useState("");
@@ -7647,6 +8828,7 @@ function EstQuickEntry({
   const [newStoreModalOpen, setNewStoreModalOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [entryStatusView, setEntryStatusView] = useState<"all" | "entered" | "missing">("all");
+  const [estTimeGoneView, setEstTimeGoneView] = useState<"all" | "green" | "yellow" | "orange" | "red" | "unavailable">("all");
   const canEdit = Boolean(selectedManager) && canEditManager(selectedManager);
   const [draftEsts, setDraftEsts] = useState<EstRecord[]>(ests);
   const [hasUnsavedEstChanges, setHasUnsavedEstChanges] = useState(false);
@@ -7713,6 +8895,9 @@ function EstQuickEntry({
     }
   }, [activeManagers, selectedManager]);
   const [statusView, setStatusView] = useState<"active" | "paused" | "ended">("active");
+  const [estHistoryStoreCode, setEstHistoryStoreCode] = useState("");
+  const [estHistoryCategory, setEstHistoryCategory] = useState<StoreHistoryEntry["category"]>("일시중단");
+  const [estHistoryContent, setEstHistoryContent] = useState("");
   const [channelView, setChannelView] = useState<"all" | "store" | "nonStore">("all");
   const [entryView, setEntryView] = useState<"store" | "brand">("store");
   const [openBrand, setOpenBrand] = useState("");
@@ -7726,10 +8911,9 @@ function EstQuickEntry({
     | "status"
     | "prevYearSales"
     | "prevSales"
-    | "prevEst"
-    | "prevEstRate"
+    | "currentSales"
+    | "estTimeGoneRate"
     | "est"
-    | "estDifference"
   >("name");
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
   const prevMonth = previousMonth(month);
@@ -7739,7 +8923,11 @@ function EstQuickEntry({
     const map = new Map<string, number>();
     draftEsts
       .filter((e) => e.month === month)
-      .forEach((e) => map.set(e.storeCode, Number(e.amount || 0)));
+      .forEach((e) => {
+        const codeKey = estCodeKey(e.storeCode);
+        if (!codeKey) return;
+        map.set(codeKey, (map.get(codeKey) || 0) + Number(e.amount || 0));
+      });
     return map;
   }, [draftEsts, month]);
 
@@ -7761,7 +8949,11 @@ function EstQuickEntry({
     const map = new Map<string, number>();
     draftEsts
       .filter((e) => e.month === prevMonth)
-      .forEach((e) => map.set(e.storeCode, Number(e.amount || 0)));
+      .forEach((e) => {
+        const codeKey = estCodeKey(e.storeCode);
+        if (!codeKey) return;
+        map.set(codeKey, (map.get(codeKey) || 0) + Number(e.amount || 0));
+      });
     return map;
   }, [draftEsts, prevMonth]);
 
@@ -7769,17 +8961,43 @@ function EstQuickEntry({
     const map = new Map<string, number>();
     sales
       .filter((row) => row.period === "prevMonth" && row.refMonth === month)
-      .forEach((row) => map.set(row.storeCode, (map.get(row.storeCode) || 0) + Number(row.salesAmount || 0)));
+      .forEach((row) => {
+        const codeKey = estCodeKey(row.storeCode);
+        if (!codeKey) return;
+        map.set(codeKey, (map.get(codeKey) || 0) + Number(row.salesAmount || 0));
+      });
 
     // 전월 비교용 업로드가 없고 실제 전월 데이터가 current로 저장되어 있는 경우를 대비한 보조 계산입니다.
     if (map.size === 0) {
       sales
         .filter((row) => row.period === "current" && inRange(row.saleDate, monthStart(prevMonth), monthEnd(prevMonth)))
-        .forEach((row) => map.set(row.storeCode, (map.get(row.storeCode) || 0) + Number(row.salesAmount || 0)));
+        .forEach((row) => {
+        const codeKey = estCodeKey(row.storeCode);
+        if (!codeKey) return;
+        map.set(codeKey, (map.get(codeKey) || 0) + Number(row.salesAmount || 0));
+      });
     }
 
     return map;
   }, [sales, month, prevMonth]);
+
+  const currentSalesMap = useMemo(() => {
+    const map = new Map<string, number>();
+    const effectiveDate = date.startsWith(month) ? date : monthEnd(month);
+    sales
+      .filter(
+        (row) =>
+          row.period === "current" &&
+          inRange(row.saleDate, monthStart(month), effectiveDate),
+      )
+      .forEach((row) =>
+        map.set(
+          estCodeKey(row.storeCode),
+          (map.get(estCodeKey(row.storeCode)) || 0) + Number(row.salesAmount || 0),
+        ),
+      );
+    return map;
+  }, [sales, month, date]);
 
   const prevYearSalesMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -7787,8 +9005,8 @@ function EstQuickEntry({
       .filter((row) => row.period === "prevYear" && row.refMonth === month)
       .forEach((row) =>
         map.set(
-          row.storeCode,
-          (map.get(row.storeCode) || 0) + Number(row.salesAmount || 0),
+          estCodeKey(row.storeCode),
+          (map.get(estCodeKey(row.storeCode)) || 0) + Number(row.salesAmount || 0),
         ),
       );
 
@@ -7804,12 +9022,11 @@ function EstQuickEntry({
               monthEnd(prevYearMonthValue),
             ),
         )
-        .forEach((row) =>
-          map.set(
-            row.storeCode,
-            (map.get(row.storeCode) || 0) + Number(row.salesAmount || 0),
-          ),
-        );
+        .forEach((row) => {
+          const codeKey = estCodeKey(row.storeCode);
+          if (!codeKey) return;
+          map.set(codeKey, (map.get(codeKey) || 0) + Number(row.salesAmount || 0));
+        });
     }
 
     return map;
@@ -7818,15 +9035,14 @@ function EstQuickEntry({
   const rows = useMemo(() => {
     const statusOrder: Record<Store["status"], number> = {
       거래중: 0,
-      거래중단: 1,
+      기타: 1,
       거래종료: 2,
     };
 
     const getSortValue = (store: Store): string | number => {
-      const prevYearSales = prevYearSalesMap.get(store.code) || 0;
-      const prevSales = prevSalesMap.get(store.code) || 0;
-      const prevEst = prevEstMap.get(store.code) || 0;
-      const est = estMap.get(store.code) || 0;
+      const prevYearSales = prevYearSalesMap.get(estCodeKey(store.code)) || 0;
+      const prevSales = prevSalesMap.get(estCodeKey(store.code)) || 0;
+      const est = estMap.get(estCodeKey(store.code)) || 0;
 
       switch (sortKey) {
         case "brand":
@@ -7841,30 +9057,31 @@ function EstQuickEntry({
           return prevYearSales;
         case "prevSales":
           return prevSales;
-        case "prevEst":
-          return prevEst;
-        case "prevEstRate":
-          return prevEst ? (prevSales / prevEst) * 100 : -1;
+        case "currentSales":
+          return currentSalesMap.get(estCodeKey(store.code)) || 0;
+        case "estTimeGoneRate": {
+          const currentSales = currentSalesMap.get(estCodeKey(store.code)) || 0;
+          const timeGoneEst = est * (timeGone.timeGoneRate / 100);
+          return timeGoneEst ? (currentSales / timeGoneEst) * 100 : -1;
+        }
         case "est":
           return est;
-        case "estDifference":
-          return est - prevEst;
         case "name":
         default:
           return store.name || "";
       }
     };
 
-    const filtered = stores
+    const filtered = estListingStores
       .filter((store) => {
         if (statusView === "active") return store.status === "거래중";
-        if (statusView === "paused") return store.status === "거래중단";
+        if (statusView === "paused") return store.status === "기타";
         return store.status === "거래종료";
       })
       .filter((store) => store.manager.trim().toUpperCase() === selectedManager)
       .filter((store) => {
-        if (channelView === "store") return store.storeType === "매장";
-        if (channelView === "nonStore") return store.storeType !== "매장";
+        if (channelView === "store") return estStoreClassification(store) === "매장";
+        if (channelView === "nonStore") return estStoreClassification(store) === "비매장";
         return true;
       })
       .filter((store) => {
@@ -7874,10 +9091,23 @@ function EstQuickEntry({
           .some((value) => String(value || "").toLowerCase().includes(query));
       })
       .filter((store) => {
-        const entered = Number(estMap.get(store.code) || 0) !== 0;
+        const entered = Number(estMap.get(estCodeKey(store.code)) || 0) !== 0;
         if (entryStatusView === "entered") return entered;
         if (entryStatusView === "missing") return !entered;
         return true;
+      })
+      .filter((store) => {
+        if (estTimeGoneView === "all") return true;
+        const est = Number(estMap.get(estCodeKey(store.code)) || 0);
+        const currentSales = Number(currentSalesMap.get(estCodeKey(store.code)) || 0);
+        const timeGoneEst = est * (timeGone.timeGoneRate / 100);
+        if (!timeGoneEst) return estTimeGoneView === "unavailable";
+        const rate = (currentSales / timeGoneEst) * 100;
+        if (estTimeGoneView === "green") return rate >= 100;
+        if (estTimeGoneView === "yellow") return rate >= 70 && rate < 100;
+        if (estTimeGoneView === "red") return rate < 40;
+        if (estTimeGoneView === "orange") return rate >= 40 && rate < 70;
+        return false;
       });
 
     const sorted = [...filtered].sort((a, b) => {
@@ -7899,7 +9129,7 @@ function EstQuickEntry({
       (orderMap.get(b.code) ?? Number.MAX_SAFE_INTEGER),
     );
   }, [
-    stores,
+    estListingStores,
     selectedManager,
     statusView,
     channelView,
@@ -7907,21 +9137,23 @@ function EstQuickEntry({
     sortDirection,
     prevYearSalesMap,
     prevSalesMap,
-    prevEstMap,
     estMap,
+    currentSalesMap,
+    timeGone.timeGoneRate,
     editingStoreCode,
     frozenRowOrder,
     searchTerm,
     entryStatusView,
+    estTimeGoneView,
   ]);
 
   const openBrandStores = useMemo(() => {
     if (!openBrand) return [];
-    return stores
+    return estListingStores
       .filter((store) => displayBrand(store.brand) === openBrand)
       .filter((store) => store.manager.trim().toUpperCase() === selectedManager)
       .sort((a, b) => a.name.localeCompare(b.name, "ko-KR", { numeric: true }));
-  }, [stores, openBrand, selectedManager]);
+  }, [estListingStores, openBrand, selectedManager]);
 
   const brandEntryRows = useMemo(() => {
     const grouped = new Map<string, Store[]>();
@@ -7933,16 +9165,16 @@ function EstQuickEntry({
       .map(([brand, groupedStores]) => ({
         brand,
         stores: groupedStores,
-        est: groupedStores.reduce((sum, store) => sum + Number(estMap.get(store.code) || 0), 0),
-        prevEst: groupedStores.reduce((sum, store) => sum + Number(prevEstMap.get(store.code) || 0), 0),
-        prevSales: groupedStores.reduce((sum, store) => sum + Number(prevSalesMap.get(store.code) || 0), 0),
-        prevYearSales: groupedStores.reduce((sum, store) => sum + Number(prevYearSalesMap.get(store.code) || 0), 0),
+        est: groupedStores.reduce((sum, store) => sum + Number(estMap.get(estCodeKey(store.code)) || 0), 0),
+        prevEst: groupedStores.reduce((sum, store) => sum + Number(prevEstMap.get(estCodeKey(store.code)) || 0), 0),
+        prevSales: groupedStores.reduce((sum, store) => sum + Number(prevSalesMap.get(estCodeKey(store.code)) || 0), 0),
+        prevYearSales: groupedStores.reduce((sum, store) => sum + Number(prevYearSalesMap.get(estCodeKey(store.code)) || 0), 0),
       }))
       .sort((a, b) => a.brand.localeCompare(b.brand, "ko-KR", { numeric: true }));
   }, [rows, estMap, prevEstMap, prevSalesMap, prevYearSalesMap]);
 
   const managerInfo = useMemo(() => {
-    const managerStores = stores.filter(
+    const managerStores = estListingStores.filter(
       (store) =>
         store.manager.trim().toUpperCase() === selectedManager,
     );
@@ -7952,43 +9184,46 @@ function EstQuickEntry({
       store: managerStores.filter((store) => store.storeType === "매장").length,
       nonStore: managerStores.filter((store) => store.storeType !== "매장").length,
       active: managerStores.filter((store) => store.status === "거래중").length,
-      paused: managerStores.filter((store) => store.status === "거래중단").length,
+      paused: managerStores.filter((store) => store.status === "기타").length,
       ended: managerStores.filter((store) => store.status === "거래종료").length,
     };
-  }, [stores, selectedManager]);
+  }, [estListingStores, selectedManager]);
 
   const filteredEstTotal = rows.reduce(
-    (total, store) => total + Number(estMap.get(store.code) || 0),
+    (total, store) => total + Number(estMap.get(estCodeKey(store.code)) || 0),
     0,
   );
   const filteredStoreCount = rows.filter((store) => store.storeType === "매장").length;
   const filteredNonStoreCount = rows.filter((store) => store.storeType !== "매장").length;
   const storeEstTotal = rows
     .filter((store) => store.storeType === "매장")
-    .reduce((total, store) => total + Number(estMap.get(store.code) || 0), 0);
+    .reduce((total, store) => total + Number(estMap.get(estCodeKey(store.code)) || 0), 0);
   const nonStoreEstTotal = rows
     .filter((store) => store.storeType !== "매장")
-    .reduce((total, store) => total + Number(estMap.get(store.code) || 0), 0);
+    .reduce((total, store) => total + Number(estMap.get(estCodeKey(store.code)) || 0), 0);
   const selectedManagerEstSummary = useMemo(() => {
-    const selectedStores = stores.filter(
+    const selectedStores = estListingStores.filter(
       (store) => store.manager.trim().toUpperCase() === selectedManager,
     );
-    const selectedCodes = new Set(selectedStores.map((store) => store.code));
-    const totals = { storeEst: 0, nonStoreEst: 0 };
+    const selectedCodes = new Set(selectedStores.map((store) => estCodeKey(store.code)));
+    const totals = { storeEst: 0, nonStoreEst: 0, totalEst: 0 };
+    const selectedStoreMap = new Map(selectedStores.map((store) => [estCodeKey(store.code), store]));
     draftEsts
-      .filter((row) => row.month === month && selectedCodes.has(row.storeCode))
+      .filter((row) => row.month === month && selectedCodes.has(estCodeKey(row.storeCode)))
       .forEach((row) => {
-        const store = selectedStores.find((item) => item.code === row.storeCode);
-        if (store?.storeType === "매장") totals.storeEst += Number(row.amount || 0);
-        else totals.nonStoreEst += Number(row.amount || 0);
+        const amount = Number(row.amount || 0);
+        totals.totalEst += amount;
+        const classification = estStoreClassification(selectedStoreMap.get(estCodeKey(row.storeCode)));
+        if (classification === "매장") totals.storeEst += amount;
+        else if (classification === "비매장") totals.nonStoreEst += amount;
       });
     return totals;
-  }, [stores, draftEsts, month, selectedManager]);
+  }, [estListingStores, draftEsts, month, selectedManager]);
 
   const selectedChannelLabel =
     channelView === "store" ? "매장" : channelView === "nonStore" ? "비매장" : "전체 채널";
   const selectedStatusLabel =
-    statusView === "active" ? "거래중" : statusView === "paused" ? "거래중지" : "거래종료";
+    statusView === "active" ? "거래중" : statusView === "paused" ? "기타" : "거래종료";
   const selectedManagerConfig = activeManagers.find((config) => config.name === selectedManager);
   const canEditTarget = canEdit && Boolean(selectedManagerConfig?.canTarget);
   const targetTotal = targetByType.store + targetByType.nonStore;
@@ -8010,14 +9245,14 @@ function EstQuickEntry({
   const selectedManagerStoreCodes = useMemo(
     () =>
       new Set(
-        stores
+        estListingStores
           .filter(
             (store) =>
               store.manager.trim().toUpperCase() === selectedManager,
           )
-          .map((store) => store.code),
+          .map((store) => estCodeKey(store.code)),
       ),
-    [stores, selectedManager],
+    [estListingStores, selectedManager],
   );
 
   const selectedManagerEstInputCount = useMemo(
@@ -8025,7 +9260,7 @@ function EstQuickEntry({
       draftEsts.filter(
         (row) =>
           row.month === month &&
-          selectedManagerStoreCodes.has(row.storeCode) &&
+          selectedManagerStoreCodes.has(estCodeKey(row.storeCode)) &&
           Number(row.amount || 0) !== 0,
       ).length,
     [draftEsts, month, selectedManagerStoreCodes],
@@ -8034,7 +9269,7 @@ function EstQuickEntry({
   const openBrandEstTotal = useMemo(
     () =>
       openBrandStores.reduce(
-        (total, store) => total + Number(estMap.get(store.code) || 0),
+        (total, store) => total + Number(estMap.get(estCodeKey(store.code)) || 0),
         0,
       ),
     [openBrandStores, estMap],
@@ -8043,7 +9278,7 @@ function EstQuickEntry({
   const openBrandEnteredCount = useMemo(
     () =>
       openBrandStores.filter(
-        (store) => Number(estMap.get(store.code) || 0) !== 0,
+        (store) => Number(estMap.get(estCodeKey(store.code)) || 0) !== 0,
       ).length,
     [openBrandStores, estMap],
   );
@@ -8064,7 +9299,7 @@ function EstQuickEntry({
 
     setDraftEsts((prev) =>
       prev.map((row) =>
-        row.month === month && selectedManagerStoreCodes.has(row.storeCode)
+        row.month === month && selectedManagerStoreCodes.has(estCodeKey(row.storeCode))
           ? { ...row, amount: 0 }
           : row,
       ),
@@ -8093,10 +9328,11 @@ function EstQuickEntry({
   const updateEst = (store: Store, amount: number) => {
     if (!canEdit || store.status !== "거래중") return;
     setDraftEsts((prev) => {
-      const exists = prev.some((row) => row.month === month && row.storeCode === store.code);
+      const storeCodeKey = estCodeKey(store.code);
+      const exists = prev.some((row) => row.month === month && estCodeKey(row.storeCode) === storeCodeKey);
       if (exists) {
         return prev.map((row) =>
-          row.month === month && row.storeCode === store.code
+          row.month === month && estCodeKey(row.storeCode) === storeCodeKey
             ? { ...row, storeName: store.name, amount }
             : row,
         );
@@ -8111,15 +9347,16 @@ function EstQuickEntry({
     const activeStores = groupedStores.filter((store) => store.status === "거래중");
     if (!activeStores.length) return;
     const representative = activeStores[0];
-    const groupedCodes = new Set(groupedStores.map((store) => store.code));
+    const groupedCodes = new Set(groupedStores.map((store) => estCodeKey(store.code)));
+    const representativeCodeKey = estCodeKey(representative.code);
     setDraftEsts((prev) => {
       const next = prev.map((row) =>
-        row.month === month && groupedCodes.has(row.storeCode)
-          ? { ...row, amount: row.storeCode === representative.code ? amount : 0 }
+        row.month === month && groupedCodes.has(estCodeKey(row.storeCode))
+          ? { ...row, amount: estCodeKey(row.storeCode) === representativeCodeKey ? amount : 0 }
           : row,
       );
       const representativeExists = next.some(
-        (row) => row.month === month && row.storeCode === representative.code,
+        (row) => row.month === month && estCodeKey(row.storeCode) === representativeCodeKey,
       );
       return representativeExists
         ? next
@@ -8129,9 +9366,36 @@ function EstQuickEntry({
   };
 
   const updateStoreStatus = (store: Store, status: Store["status"]) => {
-    if (!canEdit) return;
-    if (!isAdmin && status === "거래종료") return;
-    setStores(stores.map((row) => row.code === store.code ? { ...row, status } : row));
+    // EST와 월초관리 거래처 리스트는 동일한 ablab_stores_v15 마스터를 사용합니다.
+    // EST에서 상태를 변경하면 즉시 공통 마스터에 저장하고, 월초관리에도 반영합니다.
+    // 담당자들은 입력기간이 잠긴 뒤에도 상태와 히스토리를 관리할 수 있습니다.
+    if (!selectedManager) return;
+    setStores(stores.some((row) => norm(row.code) === norm(store.code))
+      ? stores.map((row) => norm(row.code) === norm(store.code) ? { ...row, status } : row)
+      : [...stores, { ...store, status }]);
+    if (status === "기타") setEstHistoryStoreCode(store.code);
+    else if (estHistoryStoreCode === store.code) {
+      setEstHistoryStoreCode("");
+      setEstHistoryContent("");
+    }
+  };
+
+  const saveEstStoreHistory = () => {
+    const content = estHistoryContent.trim();
+    const target = estListingStores.find((row) => row.code === estHistoryStoreCode);
+    if (!target || target.status !== "기타") return alert("거래상태가 기타인 거래처만 히스토리를 작성할 수 있습니다.");
+    if (!content) return alert("히스토리 내용을 입력해주세요.");
+    const entry: StoreHistoryEntry = {
+      id: `store-history-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      category: estHistoryCategory,
+      content,
+      author: selectedManager || target.manager || "",
+    };
+    setStores(stores.some((row) => row.code === target.code)
+      ? stores.map((row) => row.code === target.code ? { ...row, history: [entry, ...(row.history || [])] } : row)
+      : [...stores, { ...target, history: [entry, ...(target.history || [])] }]);
+    setEstHistoryContent("");
   };
 
   const updateTargetByType = (storeType: StoreType, amount: number) => {
@@ -8172,210 +9436,36 @@ function EstQuickEntry({
         <div className="flex flex-wrap items-end gap-3 border-b border-slate-200 bg-white px-4 py-3">
           <label className="w-[150px] shrink-0">
             <span className="mb-1 block text-[10px] font-extrabold text-slate-500">담당자</span>
-            <select
-              value={selectedManager}
-              onChange={(event) => setSelectedManager(event.target.value)}
-              className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-extrabold text-slate-800 outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-100"
-              aria-label="EST 담당자 선택"
-            >
-              {activeManagers.map((config) => {
-                const managerStoreCount = stores.filter(
-                  (store) => store.manager.trim().toUpperCase() === config.name,
-                ).length;
-                return (
-                  <option key={config.name} value={config.name}>
-                    {config.name} ({managerStoreCount})
-                  </option>
-                );
-              })}
+            <select value={selectedManager} onChange={(event) => setSelectedManager(event.target.value)} className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-extrabold text-slate-800 outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-100" aria-label="EST 담당자 선택">
+              {activeManagers.map((config) => { const managerStoreCount = estListingStores.filter((store) => store.manager.trim().toUpperCase() === config.name).length; return <option key={config.name} value={config.name}>{config.name} ({managerStoreCount})</option>; })}
             </select>
           </label>
-
-          <div className={`flex h-9 items-center rounded-lg border px-3 text-[11px] font-extrabold ${canEdit ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-red-200 bg-red-50 text-red-600"}`}>
-            {canEdit ? `🔓 ${selectedManager} 입력 가능` : `🔒 ${selectedManager} 입력 잠금`}
-          </div>
-
-          <div className="flex min-h-10 items-center gap-4 pb-0.5 text-[12px] font-bold text-slate-600">
-            <span>
-              거래처 <strong className="text-slate-900">{won(managerInfo.total)}개</strong>
-            </span>
-            <span className="h-4 w-px bg-slate-200" />
-            <span>
-              매장 <strong className="text-slate-900">{won(managerInfo.store)}개</strong>
-            </span>
-            <span className="h-4 w-px bg-slate-200" />
-            <span>
-              비매장 <strong className="text-slate-900">{won(managerInfo.nonStore)}개</strong>
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={resetSelectedManagerEst}
-            disabled={!canEdit || selectedManagerEstInputCount === 0}
-            className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-[11px] font-extrabold text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
-            title={`${selectedManager} 담당자의 ${month} 당월 EST만 초기화합니다.`}
-          >
-            당월 EST 초기화 ({selectedManagerEstInputCount}건)
-          </button>
-
-          <button
-            type="button"
-            onClick={saveEstChanges}
-            disabled={!hasUnsavedEstChanges}
-            className="h-9 rounded-lg bg-orange-500 px-4 text-[11px] font-extrabold text-white shadow-sm transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
-            title="입력한 EST 변경사항을 저장합니다."
-          >
-            {hasUnsavedEstChanges ? "EST 저장 · 변경사항 있음" : "EST 저장 완료"}
-          </button>
-
-          <div className="ml-auto flex min-w-0 flex-wrap items-end justify-end gap-2">
-            <label className="relative block w-[260px] max-w-full">
-              <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">⌕</span>
-              <input
-                value={searchTerm}
-                onChange={(event) => setSearchTerm(event.target.value)}
-                placeholder="거래처명 · 코드 · 브랜드 검색"
-                className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs font-semibold outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-100"
-              />
-            </label>
-
-            <div className="flex items-center rounded-xl border border-violet-200 bg-violet-50 p-1 text-xs font-extrabold">
-              <button
-                type="button"
-                onClick={() => setEntryView("store")}
-                className={`rounded-lg px-3 py-2 transition ${entryView === "store" ? "bg-white text-violet-700 shadow-sm" : "text-slate-600"}`}
-              >
-                거래처별 입력
-              </button>
-              <button
-                type="button"
-                onClick={() => setEntryView("brand")}
-                className={`rounded-lg px-3 py-2 transition ${entryView === "brand" ? "bg-white text-violet-700 shadow-sm" : "text-slate-600"}`}
-              >
-                브랜드별 입력
-              </button>
-            </div>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-[10px] font-extrabold text-slate-500">채널</span>
-              <select
-                value={channelView}
-                onChange={(e) => setChannelView(e.target.value as "all" | "store" | "nonStore")}
-                className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 outline-none focus:border-orange-400"
-                aria-label="매장 비매장 채널 필터"
-              >
-                <option value="all">전체 채널</option>
-                <option value="store">매장</option>
-                <option value="nonStore">비매장</option>
-              </select>
-            </label>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-[10px] font-extrabold text-slate-500">입력상태</span>
-              <select
-                value={entryStatusView}
-                onChange={(event) => setEntryStatusView(event.target.value as "all" | "entered" | "missing")}
-                className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 outline-none focus:border-violet-500"
-                aria-label="EST 입력상태 필터"
-              >
-                <option value="all">전체</option>
-                <option value="entered">입력 완료</option>
-                <option value="missing">미입력</option>
-              </select>
-            </label>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-[10px] font-extrabold text-slate-500">거래상태</span>
-              <select
-                value={statusView}
-                onChange={(event) => setStatusView(event.target.value as "active" | "paused" | "ended")}
-                className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 outline-none focus:border-violet-500"
-                aria-label="거래상태 필터"
-              >
-                <option value="active">거래중</option>
-                <option value="paused">거래중지</option>
-                <option value="ended">거래종료</option>
-              </select>
-            </label>
-
-            <button
-              type="button"
-              onClick={() => setNewStoreModalOpen(true)}
-              disabled={!selectedManager}
-              className="h-9 rounded-lg border border-emerald-600 bg-emerald-600 px-4 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:border-slate-300 disabled:bg-slate-300"
-            >
-              + 신규 거래처 생성
-            </button>
+          <div className={`flex h-9 items-center rounded-lg border px-3 text-[11px] font-extrabold ${canEdit ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-red-200 bg-red-50 text-red-600"}`}>{canEdit ? `🔓 ${selectedManager} 입력 가능` : `🔒 ${selectedManager} 입력 잠금`}</div>
+          <div className="flex min-h-10 items-center gap-4 pb-0.5 text-[12px] font-bold text-slate-600"><span>거래처 <strong className="text-slate-900">{won(managerInfo.total)}개</strong></span><span className="h-4 w-px bg-slate-200" /><span>매장 <strong className="text-slate-900">{won(managerInfo.store)}개</strong></span><span className="h-4 w-px bg-slate-200" /><span>비매장 <strong className="text-slate-900">{won(managerInfo.nonStore)}개</strong></span></div>
+          <div className="ml-auto flex items-center gap-2">
+            <button type="button" onClick={resetSelectedManagerEst} disabled={!canEdit || selectedManagerEstInputCount === 0} className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-[11px] font-extrabold text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40" title={`${selectedManager} 담당자의 ${month} 당월 EST만 초기화합니다.`}>↻ 당월 EST 초기화 ({selectedManagerEstInputCount}건)</button>
+            <button type="button" onClick={saveEstChanges} disabled={!hasUnsavedEstChanges} className="h-9 rounded-lg bg-blue-600 px-4 text-[11px] font-extrabold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500" title="입력한 EST 변경사항을 저장합니다.">{hasUnsavedEstChanges ? "EST 저장 · 변경사항 있음" : "EST 저장 완료"}</button>
           </div>
         </div>
 
         <div className="flex flex-wrap items-stretch gap-3 bg-slate-50/40 px-4 py-3">
           <div className="grid min-w-[560px] flex-1 grid-cols-3 gap-3">
-            <div className="rounded-xl border border-emerald-100 bg-emerald-50/50 px-4 py-3 shadow-sm">
-              <div className="text-[11px] font-extrabold text-slate-500">매장 EST 합계</div>
-              <div className="mt-1 text-xl font-black tracking-tight text-slate-900">
-                {won(selectedManagerEstSummary.storeEst)}원
-              </div>
-              <div className="mt-1 text-[10px] font-bold text-slate-400">
-                {selectedManager} · 매장 {won(managerInfo.store)}개
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-blue-100 bg-blue-50/50 px-4 py-3 shadow-sm">
-              <div className="text-[11px] font-extrabold text-slate-500">비매장 EST 합계</div>
-              <div className="mt-1 text-xl font-black tracking-tight text-slate-900">
-                {won(selectedManagerEstSummary.nonStoreEst)}원
-              </div>
-              <div className="mt-1 text-[10px] font-bold text-slate-400">
-                {selectedManager} · 비매장 {won(managerInfo.nonStore)}개
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-violet-100 bg-violet-50/50 px-4 py-3 shadow-sm">
-              <div className="text-[11px] font-extrabold text-slate-500">전체 EST 합계</div>
-              <div className="mt-1 text-xl font-black tracking-tight text-slate-900">
-                {won(selectedManagerEstSummary.storeEst + selectedManagerEstSummary.nonStoreEst)}원
-              </div>
-              <div className="mt-1 text-[10px] font-bold text-slate-400">
-                전체 거래처 {won(managerInfo.total)}개
-              </div>
-            </div>
+            <div className="rounded-xl border border-emerald-100 bg-emerald-50/50 px-4 py-3 shadow-sm"><div className="text-[11px] font-extrabold text-slate-500">매장 EST 합계</div><div className="mt-1 text-xl font-black tracking-tight text-slate-900">{won(selectedManagerEstSummary.storeEst)}원</div><div className="mt-1 text-[10px] font-bold text-slate-400">{selectedManager} · 매장 {won(managerInfo.store)}개</div></div>
+            <div className="rounded-xl border border-blue-100 bg-blue-50/50 px-4 py-3 shadow-sm"><div className="text-[11px] font-extrabold text-slate-500">비매장 EST 합계</div><div className="mt-1 text-xl font-black tracking-tight text-slate-900">{won(selectedManagerEstSummary.nonStoreEst)}원</div><div className="mt-1 text-[10px] font-bold text-slate-400">{selectedManager} · 비매장 {won(managerInfo.nonStore)}개</div></div>
+            <div className="rounded-xl border border-violet-100 bg-violet-50/50 px-4 py-3 shadow-sm"><div className="text-[11px] font-extrabold text-slate-500">전체 EST 합계</div><div className="mt-1 text-xl font-black tracking-tight text-slate-900">{won(selectedManagerEstSummary.totalEst)}원</div><div className="mt-1 text-[10px] font-bold text-slate-400">전체 거래처 {won(managerInfo.total)}개</div></div>
           </div>
+          {selectedManagerConfig?.canTarget && <div className="w-[360px] max-w-full shrink-0 overflow-hidden rounded-xl border border-orange-200 bg-orange-50/50 shadow-sm"><div className="border-b border-orange-200 bg-orange-100/70 px-4 py-2 text-left text-[13px] font-extrabold text-slate-900">Target 입력</div><div className="grid grid-cols-2 divide-x divide-orange-200"><label className="px-3 py-2.5 text-center text-[12px] font-bold text-slate-700">비매장 Target<input type="text" inputMode="numeric" disabled={!canEditTarget} value={targetByType.nonStore ? won(targetByType.nonStore) : ""} onChange={(e) => updateTargetByType("비매장", num(e.target.value))} placeholder={canEditTarget ? "0" : "입력 기간 종료"} className="mt-1 h-8 w-full min-w-0 rounded-lg border border-orange-200 bg-white px-2 text-right text-[13px] font-extrabold text-slate-900 outline-none focus:border-orange-500 disabled:bg-slate-100 disabled:text-slate-500" /></label><label className="px-3 py-2.5 text-center text-[12px] font-bold text-slate-700">매장 Target<input type="text" inputMode="numeric" disabled={!canEditTarget} value={targetByType.store ? won(targetByType.store) : ""} onChange={(e) => updateTargetByType("매장", num(e.target.value))} placeholder={canEditTarget ? "0" : "입력 기간 종료"} className="mt-1 h-8 w-full min-w-0 rounded-lg border border-orange-200 bg-white px-2 text-right text-[13px] font-extrabold text-slate-900 outline-none focus:border-orange-500 disabled:bg-slate-100 disabled:text-slate-500" /></label></div></div>}
+        </div>
 
-          {selectedManagerConfig?.canTarget && (
-            <div className="w-[360px] max-w-full shrink-0 overflow-hidden rounded-xl border border-orange-200 bg-orange-50/50 shadow-sm">
-              <div className="border-b border-orange-200 bg-orange-100/70 px-4 py-2 text-left text-[13px] font-extrabold text-slate-900">
-                Target 입력
-              </div>
-              <div className="grid grid-cols-2 divide-x divide-orange-200">
-                <label className="px-3 py-2.5 text-center text-[12px] font-bold text-slate-700">
-                  매장 Target
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    disabled={!canEditTarget}
-                    value={targetByType.store ? won(targetByType.store) : ""}
-                    onChange={(e) => updateTargetByType("매장", num(e.target.value))}
-                    placeholder={canEditTarget ? "0" : "입력 기간 종료"}
-                    className="mt-1 h-8 w-full min-w-0 rounded-lg border border-orange-200 bg-white px-2 text-right text-[13px] font-extrabold text-slate-900 outline-none focus:border-orange-500 disabled:bg-slate-100 disabled:text-slate-500"
-                  />
-                </label>
-                <label className="px-3 py-2.5 text-center text-[12px] font-bold text-slate-700">
-                  비매장 Target
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    disabled={!canEditTarget}
-                    value={targetByType.nonStore ? won(targetByType.nonStore) : ""}
-                    onChange={(e) => updateTargetByType("비매장", num(e.target.value))}
-                    placeholder={canEditTarget ? "0" : "입력 기간 종료"}
-                    className="mt-1 h-8 w-full min-w-0 rounded-lg border border-orange-200 bg-white px-2 text-right text-[13px] font-extrabold text-slate-900 outline-none focus:border-orange-500 disabled:bg-slate-100 disabled:text-slate-500"
-                  />
-                </label>
-              </div>
-            </div>
-          )}
+        <div className="flex flex-wrap items-end gap-3 border-t border-slate-200 bg-white px-4 py-3">
+          <div><div className="mb-1 text-[10px] font-extrabold text-slate-500">입력 방식</div><div className="flex items-center gap-2"><button type="button" onClick={() => setEntryView("store")} className={`h-9 rounded-lg px-4 text-xs font-extrabold transition ${entryView === "store" ? "bg-blue-600 text-white shadow-sm" : "border border-slate-300 bg-white text-slate-600"}`}>▦ 거래처별 입력</button><button type="button" onClick={() => setEntryView("brand")} className={`h-9 rounded-lg px-4 text-xs font-extrabold transition ${entryView === "brand" ? "bg-blue-600 text-white shadow-sm" : "border border-slate-300 bg-white text-slate-600"}`}>◇ 브랜드별 입력</button></div></div>
+          <div className="mx-1 h-10 w-px bg-slate-200" />
+          <label className="relative block w-[360px] max-w-full"><span className="mb-1 block text-[10px] font-extrabold text-slate-500">거래처 검색</span><span className="pointer-events-none absolute bottom-[9px] left-3 text-slate-400">⌕</span><input value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="거래처명 · 코드 · 브랜드 검색" className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs font-semibold outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></label>
+          <label className="flex flex-col gap-1"><span className="text-[10px] font-extrabold text-slate-500">채널</span><select value={channelView} onChange={(e) => setChannelView(e.target.value as "all" | "store" | "nonStore")} className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700"><option value="all">전체 채널</option><option value="store">매장</option><option value="nonStore">비매장</option></select></label>
+          <label className="flex flex-col gap-1"><span className="text-[10px] font-extrabold text-slate-500">입력상태</span><select value={entryStatusView} onChange={(event) => setEntryStatusView(event.target.value as "all" | "entered" | "missing")} className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700"><option value="all">전체</option><option value="entered">입력 완료</option><option value="missing">미입력</option></select></label>
+          {entryView === "store" && <label className="flex flex-col gap-1"><span className="text-[10px] font-extrabold text-slate-500">당월 EST Time Gone 대비 진척률</span><select value={estTimeGoneView} onChange={(event) => setEstTimeGoneView(event.target.value as "all" | "green" | "yellow" | "orange" | "red" | "unavailable")} className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700"><option value="all">전체</option><option value="green">100% 이상 · 초록</option><option value="yellow">70% 이상 ~ 100% 미만 · 노랑</option><option value="orange">40% 이상 ~ 70% 미만 · 주황</option><option value="red">40% 미만 · 빨강</option><option value="unavailable">계산 불가</option></select></label>}
+          <label className="flex flex-col gap-1"><span className="text-[10px] font-extrabold text-slate-500">거래상태</span><select value={statusView} onChange={(event) => setStatusView(event.target.value as "active" | "paused" | "ended")} className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700"><option value="active">거래중</option><option value="paused">기타</option><option value="ended">거래종료</option></select></label>
+          <button type="button" onClick={() => setNewStoreModalOpen(true)} disabled={!selectedManager} className="ml-auto h-9 rounded-lg border border-emerald-600 bg-emerald-600 px-5 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:border-slate-300 disabled:bg-slate-300">+ 신규 거래처 생성</button>
         </div>
       </div>
 
@@ -8414,6 +9504,7 @@ function EstQuickEntry({
                           inputMode="numeric"
                           disabled={!canEdit || !row.stores.some((store) => store.status === "거래중")}
                           value={row.est ? won(row.est) : ""}
+                          data-est-amount="true"
                           onChange={(event) => updateBrandEst(row.stores, num(event.target.value))}
                           placeholder="0"
                           title="같은 브랜드의 여러 센터를 한 거래처로 묶어 입력합니다."
@@ -8428,7 +9519,7 @@ function EstQuickEntry({
                 </tbody>
               </table>
             ) : (
-            <table className="w-full min-w-[1770px] border-separate border-spacing-0 text-center text-[12px] whitespace-nowrap">
+            <table className="w-full min-w-[1740px] border-separate border-spacing-0 text-center text-[12px] whitespace-nowrap">
               <thead>
                 <tr className="bg-slate-100">
                   {[
@@ -8439,10 +9530,9 @@ function EstQuickEntry({
                     ["status", "거래상태", "bg-slate-100"],
                     ["prevYearSales", "전년동월 매출", "bg-[#F7FCEB]"],
                     ["prevSales", "전월 매출", "bg-[#F3FAFD]"],
-                    ["prevEst", "전월 EST", "bg-[#F3FAFD]"],
-                    ["prevEstRate", "전월 EST 달성률", "bg-[#F3FAFD]"],
+                    ["currentSales", "당일까지 매출", "bg-[#FFF4E6]"],
                     ["est", `${month} EST 입력`, "bg-yellow-100"],
-                    ["estDifference", "전월 EST 대비 차이", "bg-yellow-100"],
+                    ["estTimeGoneRate", "당월 EST Time Gone 대비 진척률", "bg-yellow-100"],
                   ].map(([key, label, background]) => (
                     <th
                       key={key}
@@ -8454,7 +9544,7 @@ function EstQuickEntry({
                         className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap hover:text-orange-700"
                         title={`${label} 정렬`}
                       >
-                        <span className={key === "prevEst" || key === "prevEstRate" || key === "est" || key === "estDifference" ? "text-[14px]" : ""}>
+                        <span className={key === "est" || key === "estTimeGoneRate" ? "text-[14px]" : ""}>
                           {label}
                         </span>
                         <span className={`text-[11px] ${sortKey === key ? "text-orange-600" : "text-slate-400"}`}>
@@ -8467,27 +9557,21 @@ function EstQuickEntry({
               </thead>
               <tbody>
                 {rows.map((store) => {
-                  const value = estMap.get(store.code) || 0;
-                  const prevYearSales = prevYearSalesMap.get(store.code) || 0;
-                  const prevSales = prevSalesMap.get(store.code) || 0;
-                  const prevEst = prevEstMap.get(store.code) || 0;
-                  const prevEstRate = prevEst ? (prevSales / prevEst) * 100 : 0;
-                  const estDifference = Number(value || 0) - Number(prevEst || 0);
-                  const isCriticalRate = Boolean(prevEst && prevEstRate < 30);
-                  const rateTone = !prevEst
+                  const value = estMap.get(estCodeKey(store.code)) || 0;
+                  const prevYearSales = prevYearSalesMap.get(estCodeKey(store.code)) || 0;
+                  const prevSales = prevSalesMap.get(estCodeKey(store.code)) || 0;
+                  const currentSales = currentSalesMap.get(estCodeKey(store.code)) || 0;
+                  const timeGoneEst = Number(value || 0) * (timeGone.timeGoneRate / 100);
+                  const estTimeGoneRate = timeGoneEst ? (currentSales / timeGoneEst) * 100 : 0;
+                  const rateTone = !timeGoneEst
                     ? "bg-slate-100 text-slate-500 ring-slate-200"
-                    : isCriticalRate
-                      ? "bg-red-600 text-white ring-red-300 shadow-red-300 animate-pulse"
-                      : prevEstRate > 120
+                    : estTimeGoneRate >= 100
+                      ? "bg-emerald-100 text-emerald-800 ring-emerald-300"
+                      : estTimeGoneRate >= 70
                         ? "bg-yellow-100 text-yellow-900 ring-yellow-300"
-                        : prevEstRate >= 80
-                          ? "bg-emerald-100 text-emerald-800 ring-emerald-300"
-                          : "bg-slate-100 text-slate-700 ring-slate-200";
-                  const differenceTone = estDifference > 0
-                    ? "text-emerald-700 bg-emerald-50"
-                    : estDifference < 0
-                      ? "text-red-600 bg-red-50"
-                      : "text-slate-500 bg-slate-50";
+                        : estTimeGoneRate < 40
+                          ? "bg-red-100 text-red-800 ring-red-300"
+                          : "bg-orange-100 text-orange-800 ring-orange-300";
                   return (
                     <tr key={store.code} className="hover:bg-orange-50/60">
                       <td className="border border-slate-300 px-3 py-2 text-center">
@@ -8500,38 +9584,33 @@ function EstQuickEntry({
                           {displayBrand(store.brand)}
                         </button>
                       </td>
-                      <td className="border border-slate-300 px-3 py-2 text-center font-semibold text-slate-900">{store.name}</td>
+                      <td className="border border-slate-300 px-3 py-2 text-center font-semibold text-slate-900"><StoreNameHistoryLink name={store.name} store={stores.find((entry) => norm(entry.code) === norm(store.code))} /></td>
                       <td className="border border-slate-300 px-3 py-2 font-bold text-slate-900">{store.manager}</td>
                       <td className="border border-slate-300 px-3 py-2 text-slate-700">{store.storeType === "매장" ? "매장" : "비매장"}</td>
                       <td className="border border-slate-300 px-3 py-2">
                         <select
                           value={store.status}
-                          disabled={!canEdit}
+                          disabled={!selectedManager}
                           onChange={(e) => updateStoreStatus(store, e.target.value as Store["status"])}
                           className={`h-8 min-w-[106px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-extrabold outline-none disabled:opacity-70 ${
                             store.status === "거래중"
                               ? "text-black"
-                              : store.status === "거래중단"
+                              : store.status === "기타"
                                 ? "text-blue-600"
                                 : "text-red-600"
                           }`}
                         >
                           <option value="거래중">거래중</option>
-                          <option value="거래중단">거래중지</option>
-                          {isAdmin && <option value="거래종료">거래종료</option>}
+                          <option value="기타">기타</option>
+                          <option value="거래종료">거래종료</option>
                         </select>
+                        {store.status === "기타" && (
+                          <button type="button" onClick={() => setEstHistoryStoreCode(store.code)} className="ml-1 h-8 rounded-lg border border-amber-300 bg-amber-50 px-2 text-[10px] font-black text-amber-800 hover:bg-amber-100">히스토리</button>
+                        )}
                       </td>
                       <td className="border border-slate-300 px-3 py-2 text-right font-semibold text-slate-900">{won(prevYearSales)}</td>
                       <td className="border border-slate-300 px-3 py-2 text-right font-semibold text-slate-900">{won(prevSales)}</td>
-                      <td className="border border-slate-300 px-3 py-2 text-right font-semibold text-slate-900">{won(prevEst)}</td>
-                      <td className="border border-slate-300 px-3 py-2">
-                        <span
-                          className={`inline-flex min-w-[86px] justify-center rounded-full px-3 py-1.5 text-xs font-extrabold ring-2 shadow-sm ${rateTone}`}
-                          style={isCriticalRate ? { animationDuration: "0.65s" } : undefined}
-                        >
-                          {isCriticalRate ? "🚨 " : ""}{prevEst ? pct(prevEstRate) : "-"}
-                        </span>
-                      </td>
+                      <td className="border border-slate-300 bg-orange-50/40 px-3 py-2 text-right font-extrabold text-slate-900">{won(currentSales)}</td>
                       <td className="border border-slate-300 px-3 py-2">
                         <input
                           type="text"
@@ -8542,6 +9621,7 @@ function EstQuickEntry({
                             setEditingStoreCode(store.code);
                             setFrozenRowOrder(rows.map((row) => row.code));
                           }}
+                          data-est-amount="true"
                           onChange={(e) => updateEst(store, num(e.target.value))}
                           onBlur={() => {
                             setEditingStoreCode("");
@@ -8551,22 +9631,25 @@ function EstQuickEntry({
                           title={
                             store.status === "거래중"
                               ? `${month} EST 입력`
-                              : "거래중단·거래종료 거래처는 당월 EST를 입력할 수 없습니다."
+                              : "기타·거래종료 거래처는 당월 EST를 입력할 수 없습니다."
                           }
                           className="h-9 w-full min-w-[150px] rounded-lg border border-slate-300 bg-white px-3 text-right text-sm font-bold text-slate-900 outline-none focus:border-orange-500 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500"
                         />
                       </td>
-                      <td className={`border border-slate-300 px-3 py-2 text-right font-extrabold ${differenceTone}`}>
-                        {value || prevEst
-                          ? `${estDifference > 0 ? "+" : ""}${won(estDifference)}`
-                          : "-"}
+                      <td className="border border-slate-300 px-3 py-2">
+                        <span
+                          className={`inline-flex min-w-[96px] justify-center rounded-full px-3 py-1.5 text-xs font-extrabold ring-2 shadow-sm ${rateTone}`}
+                          title={`당일까지 매출 ${won(currentSales)}원 ÷ (당월 EST ${won(value)}원 × Time Gone ${pct(timeGone.timeGoneRate)})`}
+                        >
+                          {timeGoneEst ? pct(estTimeGoneRate) : "-"}
+                        </span>
                       </td>
                     </tr>
                   );
                 })}
                 {!rows.length && (
                   <tr>
-                    <td colSpan={11} className="border border-slate-300 p-8 text-center text-slate-500">
+                    <td colSpan={10} className="border border-slate-300 p-8 text-center text-slate-500">
                       선택한 담당자·채널·거래상태에 해당하는 거래처가 없습니다.
                     </td>
                   </tr>
@@ -8635,19 +9718,20 @@ function EstQuickEntry({
                 </thead>
                 <tbody>
                   {openBrandStores.map((store) => {
-                    const value = estMap.get(store.code) || 0;
+                    const value = estMap.get(estCodeKey(store.code)) || 0;
                     return (
                       <tr key={store.code} className="hover:bg-orange-50/50">
-                        <td className="border border-slate-300 px-3 py-2 text-left font-bold text-slate-900">{store.name}</td>
-                        <td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(prevYearSalesMap.get(store.code) || 0)}</td>
-                        <td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(prevSalesMap.get(store.code) || 0)}</td>
+                        <td className="border border-slate-300 px-3 py-2 text-left font-bold text-slate-900"><StoreNameHistoryLink name={store.name} store={stores.find((entry) => norm(entry.code) === norm(store.code))} /></td>
+                        <td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(prevYearSalesMap.get(estCodeKey(store.code)) || 0)}</td>
+                        <td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(prevSalesMap.get(estCodeKey(store.code)) || 0)}</td>
                         <td className="border border-slate-300 px-3 py-2">
                           <input
                             type="text"
                             inputMode="numeric"
                             disabled={!canEdit || store.status !== "거래중"}
                             value={value ? won(value) : ""}
-                            onChange={(event) => updateEst(store, num(event.target.value))}
+                            data-est-amount="true"
+                          onChange={(event) => updateEst(store, num(event.target.value))}
                             placeholder={store.status === "거래중" ? "0" : "입력 제외"}
                             className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-right text-sm font-bold outline-none focus:border-orange-500 disabled:bg-slate-100 disabled:text-slate-500"
                           />
@@ -8672,6 +9756,32 @@ function EstQuickEntry({
           </div>
         </div>
       )}
+      {estHistoryStoreCode && (() => {
+        const historyStore = estListingStores.find((row) => row.code === estHistoryStoreCode);
+        if (!historyStore || historyStore.status !== "기타") return null;
+        return (
+          <div className="fixed inset-0 z-[145] flex items-center justify-center bg-black/40 p-4" onMouseDown={() => setEstHistoryStoreCode("")}>
+            <div className="w-full max-w-2xl overflow-hidden rounded-2xl border-2 border-amber-300 bg-white shadow-2xl" onMouseDown={(event) => event.stopPropagation()}>
+              <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-4">
+                <div><h3 className="text-base font-black text-amber-950">기타 거래처 히스토리</h3><p className="mt-1 text-xs font-semibold text-amber-800">{historyStore.name} · {historyStore.manager || "담당자 미지정"}</p></div>
+                <button type="button" onClick={() => setEstHistoryStoreCode("")} className="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs font-black text-amber-800">닫기</button>
+              </div>
+              <div className="p-5">
+                <div className="grid gap-2 md:grid-cols-[160px_minmax(0,1fr)_110px]">
+                  <select value={estHistoryCategory} onChange={(event) => setEstHistoryCategory(event.target.value as StoreHistoryEntry["category"])} className="h-10 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-bold">
+                    <option value="일시중단">일시중단</option><option value="휴업">휴업</option><option value="폐업확인중">폐업확인중</option><option value="재거래예정">재거래예정</option><option value="담당자변경">담당자변경</option><option value="기타">기타</option>
+                  </select>
+                  <input value={estHistoryContent} onChange={(event) => setEstHistoryContent(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") saveEstStoreHistory(); }} placeholder="히스토리 내용을 입력하세요" className="h-10 rounded-xl border-2 border-amber-300 bg-amber-50 px-3 text-sm font-semibold outline-none focus:border-amber-500" autoFocus />
+                  <button type="button" onClick={saveEstStoreHistory} className="h-10 rounded-xl bg-amber-600 px-3 text-xs font-black text-white hover:bg-amber-700">저장</button>
+                </div>
+                <div className="mt-4 max-h-72 overflow-auto rounded-xl border border-slate-200">
+                  {(historyStore.history || []).length ? (historyStore.history || []).map((entry) => <div key={entry.id} className="grid gap-2 border-b border-slate-100 px-3 py-2.5 text-[11px] last:border-b-0 md:grid-cols-[140px_100px_minmax(0,1fr)_70px]"><span className="font-bold text-slate-500">{new Date(entry.createdAt).toLocaleString("ko-KR")}</span><span className="font-black text-amber-800">{entry.category}</span><span className="font-semibold text-slate-800">{entry.content}</span><span className="text-right font-bold text-slate-500">{entry.author || "-"}</span></div>) : <div className="p-6 text-center text-xs font-semibold text-slate-400">아직 저장된 히스토리가 없습니다.</div>}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {newStoreModalOpen && (
         <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/35 p-4" onMouseDown={() => setNewStoreModalOpen(false)}>
           <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-300 bg-white shadow-2xl" onMouseDown={(event) => event.stopPropagation()} role="dialog" aria-modal="true" aria-label="신규 거래처 생성">
@@ -9312,14 +10422,24 @@ function KpiGroup({
   );
 }
 
+// EST 분류의 단일 기준: 일별이익현황에서 동기화한 월초관리 거래처 마스터.
+// 정보가 없거나 값이 유효하지 않으면 임의로 비매장에 넣지 않고 미분류로 남깁니다.
+function estStoreClassification(store?: Store): "매장" | "비매장" | "" {
+  const type = norm(store?.storeType);
+  if (type === "매장" || type === "비매장") return type;
+  const channel = norm(store?.channel);
+  return channel === "매장" || channel === "비매장" ? channel : "";
+}
+
 function metricsByStoreType(
   stores: Store[],
   targets: TargetRecord[],
   ests: EstRecord[],
   month: string,
+  estClassificationStores: Store[] = stores,
 ) {
-  const storesByCode = storeMap(stores);
-  const storeCodes = new Set(stores.filter((s) => s.storeType === "매장").map((s) => s.code));
+  const storesByCode = estStoreByCode(estClassificationStores);
+  const storeCodes = new Set(stores.filter((s) => estStoreClassification(s) === "매장").map((s) => s.code));
 
   const targetTypeOf = (t: TargetRecord) => {
     if (t.storeType === "매장" || t.storeType === "비매장") return t.storeType;
@@ -9334,15 +10454,17 @@ function metricsByStoreType(
     .filter((t) => t.month === month && targetTypeOf(t) !== "매장")
     .reduce((a, b) => a + b.amount, 0);
   const storeEst = ests
-    .filter((e) => e.month === month && storesByCode.has(e.storeCode) && storeCodes.has(e.storeCode))
+    .filter((e) => e.month === month && estStoreClassification(storesByCode.get(estCodeKey(e.storeCode))) === "매장")
     .reduce((a, b) => a + b.amount, 0);
   const nonStoreEst = ests
-    .filter((e) => e.month === month && storesByCode.has(e.storeCode) && !storeCodes.has(e.storeCode))
+    .filter((e) => e.month === month && estStoreClassification(storesByCode.get(estCodeKey(e.storeCode))) === "비매장")
     .reduce((a, b) => a + b.amount, 0);
-  const unregisteredEst = ests
-    .filter((e) => e.month === month && !storesByCode.has(e.storeCode))
-    .reduce((a, b) => a + b.amount, 0);
-  return { storeTarget, nonStoreTarget, storeEst, nonStoreEst, unregisteredEst };
+  // 전체 EST는 분류 상태와 무관하게 해당 월에 실제 저장된 EST 금액 전부의 합입니다.
+  const totalEst = ests
+    .filter((e) => e.month === month)
+    .reduce((total, row) => total + Number(row.amount || 0), 0);
+  const unregisteredEst = totalEst - storeEst - nonStoreEst;
+  return { storeTarget, nonStoreTarget, storeEst, nonStoreEst, unregisteredEst, totalEst };
 }
 
 function SalesTargetHeaderKpi({
@@ -9410,6 +10532,7 @@ function DashboardTopKpis({
   month,
   date,
   timeGone,
+  managerConfigs,
 }: {
   stores: Store[];
   sales: SalesRecord[];
@@ -9421,6 +10544,7 @@ function DashboardTopKpis({
   month: string;
   date: string;
   timeGone: ReturnType<typeof getTimeGone>;
+  managerConfigs: ManagerConfig[];
 }) {
   void setEsts;
   void isAdmin;
@@ -9436,11 +10560,11 @@ function DashboardTopKpis({
   const fullMonthSales = sum(fullMonthRows, "salesAmount");
   const profitAmount = sum(currentRows, "profitAmount");
   const profitRate = weightedProfitRate(currentRows);
-  const { storeTarget, nonStoreTarget, storeEst, nonStoreEst, unregisteredEst } =
+  const { storeTarget, nonStoreTarget, totalEst: estTotal } =
     metricsByStoreType(stores, targets, ests, month);
   const targetTotal = storeTarget + nonStoreTarget;
-  const estTotal = storeEst + nonStoreEst + unregisteredEst;
-  const expectedSalesByTimeGone = fullMonthSales * (timeGone.timeGoneRate / 100);
+  const previousMonthSales = sum(sales.filter((row) => row.period === "prevMonth" && row.refMonth === month), "salesAmount");
+  const expectedSalesByTimeGone = previousMonthSales * (timeGone.timeGoneRate / 100);
   const timeGoneCompare = expectedSalesByTimeGone
     ? (currentSales / expectedSalesByTimeGone) * 100
     : 0;
@@ -9449,7 +10573,7 @@ function DashboardTopKpis({
     {
       title: "당일까지 매출",
       value: `${won(currentSales)}원`,
-      subLabel: "Time gone 대비",
+      subLabel: "전월 Time Gone 대비",
       subValue: pct(timeGoneCompare),
       icon: "▣",
     },
@@ -9521,6 +10645,11 @@ function Dashboard({
   date,
   timeGone,
   codeMappings,
+  setCodeMappings,
+  managerConfigs,
+  totalStoreMasterCodes,
+  isAdmin,
+  setTargets,
 }: {
   stores: Store[];
   sales: SalesRecord[];
@@ -9530,8 +10659,17 @@ function Dashboard({
   date: string;
   timeGone: ReturnType<typeof getTimeGone>;
   codeMappings: StoreCodeMapping[];
+  setCodeMappings: (v: StoreCodeMapping[]) => void;
+  managerConfigs: ManagerConfig[];
+  totalStoreMasterCodes: string[];
+  isAdmin: boolean;
+  setTargets: React.Dispatch<React.SetStateAction<TargetRecord[]>>;
 }) {
   const [dashboardPriorHistory, setDashboardPriorHistory] = useState<PriorYearStoreHistoryRow[] | null>(null);
+  const [showUnassignedEst, setShowUnassignedEst] = useState(false);
+  const [targetEditOpen, setTargetEditOpen] = useState(false);
+  const [draftStoreTarget, setDraftStoreTarget] = useState("");
+  const [draftNonStoreTarget, setDraftNonStoreTarget] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -9545,7 +10683,11 @@ function Dashboard({
     return () => { cancelled = true; };
   }, [month]);
 
-  const storesByCode = storeMap(stores);
+  // EST 입력에서 보이는 동일 거래처 목록으로 모든 EST 집계와 담당자를 결정합니다.
+  const estEntryStores = useMemo(() => getEstEntryStores(stores, sales, month, codeMappings, totalStoreMasterCodes, ests),
+    [stores, sales, month, codeMappings, totalStoreMasterCodes, ests]);
+  const estEntryStoresByCode = useMemo(() => estStoreByCode(estEntryStores), [estEntryStores]);
+  const storesByCode = useMemo(() => estStoreByCode(stores), [stores]);
   const currentRows = sales.filter(
     (row) => row.period === "current" && inRange(row.saleDate, monthStart(month), date),
   );
@@ -9559,25 +10701,52 @@ function Dashboard({
     (row) => row.period === "prevYear" && row.refMonth === month,
   );
 
-  const storeTypeOf = (row: SalesRecord) => {
-    const master = storesByCode.get(row.storeCode);
-    return normalizeStoreType(master?.storeType || row.storeType, master?.channel || row.channel) === "매장"
-      ? "매장"
-      : "비매장";
+  // 대시보드의 매장/비매장 구분은 일별이익현황에 저장된 값만 사용합니다.
+  // 거래처 기준정보(stores)의 채널/매장구분으로 보정하지 않습니다.
+  const storeTypeOf = (row: SalesRecord): "매장" | "비매장" | "" => {
+    const uploadedStoreType = norm(row.storeType).trim();
+    const uploadedChannel = norm(row.channel).trim();
+    if (uploadedStoreType === "매장" || uploadedStoreType === "비매장") return uploadedStoreType;
+    if (uploadedChannel === "매장" || uploadedChannel === "비매장") return uploadedChannel;
+    return "";
   };
   const managerOf = (row: SalesRecord) => {
     const master = storesByCode.get(row.storeCode);
-    return norm(master?.manager || row.manager).trim().toUpperCase() || "미지정";
+    // 담당자 역시 일별이익현황 값을 최우선으로 사용하고, 값이 없을 때만 기준정보를 보조값으로 사용합니다.
+    // BM / YJ / SJ는 공통 담당자 코드 정규화 규칙에 따라 SCM으로 합산합니다.
+    return normalizeManagerCode(row.manager || master?.manager) || "미지정";
   };
   const brandOf = (row: SalesRecord) => {
     const master = storesByCode.get(row.storeCode);
     return displayBrand(master?.brand || row.brand);
   };
 
-  const { storeTarget, nonStoreTarget, storeEst, nonStoreEst, unregisteredEst } =
-    metricsByStoreType(stores, targets, ests, month);
+  const { storeTarget, nonStoreTarget, storeEst, nonStoreEst, totalEst } =
+    metricsByStoreType(stores, targets, ests, month, estEntryStores);
   const totalTarget = storeTarget + nonStoreTarget;
-  const totalEst = storeEst + nonStoreEst + unregisteredEst;
+  const openTargetEditor = () => {
+    if (!isAdmin) return;
+    setDraftStoreTarget(String(storeTarget));
+    setDraftNonStoreTarget(String(nonStoreTarget));
+    setTargetEditOpen(true);
+  };
+  const saveTargetEditor = () => {
+    if (!isAdmin) return;
+    const storeAmount = num(draftStoreTarget);
+    const nonStoreAmount = num(draftNonStoreTarget);
+    if (![storeAmount, nonStoreAmount].every((amount) => Number.isFinite(amount) && amount >= 0)) {
+      window.alert("Target은 0원 이상의 금액으로 입력해주세요.");
+      return;
+    }
+    if (!window.confirm(`${month} Target을 매장 ${won(storeAmount)}원 / 비매장 ${won(nonStoreAmount)}원으로 변경할까요?`)) return;
+    // 현재 월 목표만 교체합니다. 다른 월의 Target / EST / 매출 원본은 보존합니다.
+    setTargets((previous) => [
+      ...previous.filter((record) => record.month !== month),
+      { month, storeType: "매장", amount: storeAmount },
+      { month, storeType: "비매장", amount: nonStoreAmount },
+    ]);
+    setTargetEditOpen(false);
+  };
 
   const comparisonRows = ["매장", "비매장"].map((type) => {
     const isStore = type === "매장";
@@ -9590,83 +10759,127 @@ function Dashboard({
     const est = isStore ? storeEst : nonStoreEst;
     const target = isStore ? storeTarget : nonStoreTarget;
     const profit = sum(currentTypeRows, "profitAmount");
+    const previousMonthSales = sum(prevMonthTypeRows, "salesAmount");
+    const timeGoneAmount = previousMonthSales * (timeGone.timeGoneRate / 100);
     return {
       type,
       prevYearSales: sum(prevYearTypeRows, "salesAmount"),
-      prevMonthSales: sum(prevMonthTypeRows, "salesAmount"),
+      prevMonthSales: previousMonthSales,
       currentSales,
-      timeGoneRate: fullSales ? (currentSales / fullSales) * 100 : 0,
+      // 전월 Time Gone 대비: 당일까지 매출 ÷ (전월 매출 × 현재 Time Gone 비율) × 100
+      timeGoneRate: timeGoneAmount ? (currentSales / timeGoneAmount) * 100 : 0,
       fullSales,
       est,
       estRate: est ? (currentSales / est) * 100 : 0,
       target,
       targetRate: target ? (currentSales / target) * 100 : 0,
       profit,
-      profitRate: weightedProfitRate(currentTypeRows),
+      // 일별이익현황 이익금액 ÷ 일별이익현황 당일까지 매출 × 100
+      profitRate: currentSales ? (profit / currentSales) * 100 : 0,
     };
   });
 
+  // 합계도 매장/비매장으로 분류된 일별이익현황 값만 합산합니다.
+  // 따라서 기준정보의 매장구분이나 기타 채널값이 합계에 섞이지 않습니다.
+  const comparisonTotalCurrentSales = comparisonRows.reduce((total, row) => total + row.currentSales, 0);
+  const comparisonTotalFullSales = comparisonRows.reduce((total, row) => total + row.fullSales, 0);
+  const comparisonTotalProfit = comparisonRows.reduce((total, row) => total + row.profit, 0);
+  const comparisonTotalPrevMonthSales = comparisonRows.reduce((total, row) => total + row.prevMonthSales, 0);
+  const comparisonTotalTimeGoneAmount = comparisonTotalPrevMonthSales * (timeGone.timeGoneRate / 100);
   const comparisonTotal = {
-    prevYearSales: sum(prevYearRows, "salesAmount"),
-    prevMonthSales: sum(prevMonthRows, "salesAmount"),
-    currentSales: sum(currentRows, "salesAmount"),
-    fullSales: sum(fullMonthRows, "salesAmount"),
+    prevYearSales: comparisonRows.reduce((total, row) => total + row.prevYearSales, 0),
+    prevMonthSales: comparisonRows.reduce((total, row) => total + row.prevMonthSales, 0),
+    currentSales: comparisonTotalCurrentSales,
+    fullSales: comparisonTotalFullSales,
     est: totalEst,
     target: totalTarget,
-    profit: sum(currentRows, "profitAmount"),
-    profitRate: sum(currentRows, "salesAmount")
-      ? (sum(currentRows, "profitAmount") / sum(currentRows, "salesAmount")) * 100
+    profit: comparisonTotalProfit,
+    profitRate: comparisonTotalCurrentSales
+      ? (comparisonTotalProfit / comparisonTotalCurrentSales) * 100
+      : 0,
+    timeGoneRate: comparisonTotalTimeGoneAmount
+      ? (comparisonTotalCurrentSales / comparisonTotalTimeGoneAmount) * 100
       : 0,
   };
 
   const managerRows = useMemo(() => {
-    const managers = new Set<string>();
-    stores.forEach((store) => {
-      const manager = norm(store.manager).trim().toUpperCase();
-      if (manager) managers.add(manager);
-    });
-    fullMonthRows.forEach((row) => managers.add(managerOf(row)));
-    ests.filter((row) => row.month === month).forEach((row) => {
-      const store = storesByCode.get(row.storeCode);
-      managers.add(norm(store?.manager).trim().toUpperCase() || "미지정");
-    });
+    const activeManagers = managerConfigs
+      .filter((config) => config.active)
+      .map((config) => ({ ...config, name: norm(config.name).trim().toUpperCase() }))
+      .filter((config, index, list) =>
+        Boolean(config.name) && list.findIndex((item) => item.name === config.name) === index
+      )
+      .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, "ko-KR"));
 
-    const priority = ["SY", "NH", "KT", "BM"];
-    return Array.from(managers)
-      .map((manager) => {
-        const managerSales = fullMonthRows.filter((row) => managerOf(row) === manager);
-        const storeSales = sum(managerSales.filter((row) => storeTypeOf(row) === "매장"), "salesAmount");
-        const nonStoreSales = sum(managerSales.filter((row) => storeTypeOf(row) !== "매장"), "salesAmount");
-        const est = ests
-          .filter((row) => {
-            if (row.month !== month) return false;
-            const store = storesByCode.get(row.storeCode);
-            const rowManager = norm(store?.manager).trim().toUpperCase() || "미지정";
-            return rowManager === manager;
-          })
-          .reduce((total, row) => total + Number(row.amount || 0), 0);
-        const totalSales = storeSales + nonStoreSales;
-        return {
-          manager,
-          storeSales,
-          nonStoreSales,
-          totalSales,
-          est,
-          rate: est ? (totalSales / est) * 100 : 0,
-        };
-      })
-      .filter((row) => row.totalSales || row.est)
-      .sort((a, b) => {
-        const ai = priority.indexOf(a.manager);
-        const bi = priority.indexOf(b.manager);
-        if (ai !== -1 || bi !== -1) {
-          if (ai === -1) return 1;
-          if (bi === -1) return -1;
-          return ai - bi;
-        }
-        return b.totalSales - a.totalSales || a.manager.localeCompare(b.manager, "ko-KR");
+    const assignedRows = activeManagers.map((config) => {
+      const manager = config.name;
+      const managerSales = currentRows.filter((row) => managerOf(row) === manager);
+      // 담당자별 매장/비매장 매출은 일별이익현황의 매장/비매장 값을 그대로 사용합니다.
+      const storeSales = sum(managerSales.filter((row) => storeTypeOf(row) === "매장"), "salesAmount");
+      const nonStoreSales = sum(managerSales.filter((row) => storeTypeOf(row) === "비매장"), "salesAmount");
+      const est = ests
+        .filter((row) => {
+          if (row.month !== month) return false;
+          const store = estEntryStoresByCode.get(estCodeKey(row.storeCode)) || storesByCode.get(estCodeKey(row.storeCode));
+          const rowManager = norm(store?.manager).trim().toUpperCase();
+          return rowManager === manager;
+        })
+        .reduce((total, row) => total + Number(row.amount || 0), 0);
+      const totalSales = storeSales + nonStoreSales;
+      return {
+        manager,
+        storeSales,
+        nonStoreSales,
+        totalSales,
+        est,
+        rate: est ? (totalSales / est) * 100 : 0,
+      };
+    });
+    // 매출 비교 요약과 담당자별 현황은 동일한 월별 EST 저장 레코드를 사용합니다.
+    // 활성 담당자로 연결되지 않은 거래처의 EST는 임의로 배분하지 않고 별도 행으로 드러냅니다.
+    const savedMonthEst = ests
+      .filter((row) => row.month === month)
+      .reduce((total, row) => total + Number(row.amount || 0), 0);
+    const assignedEst = assignedRows.reduce((total, row) => total + row.est, 0);
+    const unresolvedEst = savedMonthEst - assignedEst;
+    if (Math.abs(unresolvedEst) < 0.000001) return assignedRows;
+    return [...assignedRows, {
+      manager: "담당자 확인 필요",
+      storeSales: 0,
+      nonStoreSales: 0,
+      totalSales: 0,
+      est: unresolvedEst,
+      rate: 0,
+    }];
+  }, [managerConfigs, currentRows, ests, month, estEntryStoresByCode, storesByCode]);
+
+  // 담당자별 집계에서 빠진 EST 원본 레코드를 그대로 보여줍니다.
+  // 읽기 전용 진단이며 EST/거래처 정보는 자동 변경하지 않습니다.
+  const unresolvedEstDetails = useMemo(() => {
+    const active = new Set(managerConfigs.filter((item) => item.active)
+      .map((item) => normalizeManagerCode(item.name)));
+    const latestSale = new Map<string, SalesRecord>();
+    sales.filter((row) => row.period === "current" && norm(row.storeCode))
+      .forEach((row) => {
+        const old = latestSale.get(estCodeKey(row.storeCode));
+        if (!old || (row.saleDate || "") >= (old.saleDate || "")) latestSale.set(estCodeKey(row.storeCode), row);
       });
-  }, [stores, fullMonthRows, ests, month]);
+    return ests.filter((row) => row.month === month).flatMap((row) => {
+      const store = estEntryStoresByCode.get(estCodeKey(row.storeCode)) || storesByCode.get(estCodeKey(row.storeCode));
+      const assigned = normalizeManagerCode(store?.manager);
+      if (active.has(assigned)) return [];
+      const master = storesByCode.get(estCodeKey(row.storeCode));
+      const recent = latestSale.get(estCodeKey(row.storeCode));
+      const lastManager = normalizeManagerCode(recent?.manager);
+      const reason = !store ? "EST 목록에 거래처코드 없음" : !assigned ? "EST 기준 담당자 공란" : "활성 담당자 목록과 불일치";
+      return [{
+        code: norm(row.storeCode), name: store?.name || master?.name || row.storeName || "(이름 없음)",
+        amount: Number(row.amount || 0), manager: assigned || "미지정",
+        masterManager: normalizeManagerCode(master?.manager) || "미지정",
+        salesManager: lastManager || "해당 월 자료에서 확인 불가", reason,
+      }];
+    }).sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name, "ko-KR"));
+  }, [ests, month, estEntryStoresByCode, storesByCode, managerConfigs, sales]);
 
   const managerTotals = managerRows.reduce(
     (acc, row) => ({
@@ -9699,28 +10912,34 @@ function Dashboard({
     if (dashboardPriorHistory === null) return null;
     const keys = new Set<string>();
     dashboardPriorHistory.forEach((row) => {
+      const historyCode = norm(row.store_code);
+      const historyName = normalizeStoreNameKey(row.store_name);
+
+      // 신규 여부는 기준정보(stores)가 아니라 실제 과거 매출 이력으로만 판단합니다.
+      // 거래처 코드 변경을 위해 사용자가 확정한 수동 매핑만 현재 코드/명으로 함께 연결합니다.
+      if (historyCode) keys.add(`code:${historyCode}`);
+      if (historyName) keys.add(`name:${historyName}`);
+
       const manual = codeMappings.find((mapping) =>
-        (norm(mapping.oldCode) && norm(mapping.oldCode) === norm(row.store_code)) ||
-        (normalizeStoreNameKey(mapping.oldName) && normalizeStoreNameKey(mapping.oldName) === normalizeStoreNameKey(row.store_name))
+        (norm(mapping.oldCode) && norm(mapping.oldCode) === historyCode) ||
+        (normalizeStoreNameKey(mapping.oldName) && normalizeStoreNameKey(mapping.oldName) === historyName)
       );
-      const mappedCode = manual?.currentCode || row.store_code;
-      const mappedName = manual?.currentName || row.store_name;
-      const resolved = resolveStoreInfo(mappedCode, mappedName, {}, stores);
-      const codeKey = norm(resolved.code || mappedCode);
-      const nameKey = normalizeStoreNameKey(resolved.name || mappedName);
-      if (codeKey) keys.add(`code:${codeKey}`);
-      if (nameKey) keys.add(`name:${nameKey}`);
+      const mappedCode = norm(manual?.currentCode);
+      const mappedName = normalizeStoreNameKey(manual?.currentName);
+      if (mappedCode) keys.add(`code:${mappedCode}`);
+      if (mappedName) keys.add(`name:${mappedName}`);
     });
     return keys;
-  }, [dashboardPriorHistory, stores, codeMappings]);
+  }, [dashboardPriorHistory, codeMappings]);
 
   const newStoreRows = useMemo(() => {
     if (!dashboardPriorKeys) return [];
     const newCodes = new Set<string>();
     currentRows.forEach((row) => {
-      const master = storesByCode.get(row.storeCode);
-      const codeKey = norm(master?.code || row.storeCode);
-      const nameKey = normalizeStoreNameKey(master?.name || row.storeName);
+      // 당월 거래처 역시 일별이익현황에 들어온 코드/거래처명을 그대로 기준으로 비교합니다.
+      // stores에 등록되어 있다는 이유만으로 기존 거래처로 판정하지 않습니다.
+      const codeKey = norm(row.storeCode);
+      const nameKey = normalizeStoreNameKey(row.storeName);
       const existedBefore =
         (codeKey && dashboardPriorKeys.has(`code:${codeKey}`)) ||
         (nameKey && dashboardPriorKeys.has(`name:${nameKey}`));
@@ -9764,6 +10983,37 @@ function Dashboard({
 
   return (
     <div className="space-y-4 pb-8">
+      {showUnassignedEst && typeof document !== "undefined" && createPortal(
+        <div className="fixed inset-0 z-[2147483647] flex items-center justify-center bg-black/50 p-4"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setShowUnassignedEst(false); }}>
+          <section role="dialog" aria-modal="true" aria-label="담당자 확인 필요 EST 상세"
+            className="flex max-h-[85vh] w-full max-w-[1100px] flex-col overflow-hidden rounded-xl bg-white text-slate-900 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+              <div><h3 className="text-base font-black">담당자 확인 필요 · EST 거래처 상세</h3>
+                <p className="mt-1 text-xs text-slate-500">{month} · {unresolvedEstDetails.length}건 · {won(unresolvedEstDetails.reduce((sum, row) => sum + row.amount, 0))}원 · 조회 전용</p></div>
+              <button type="button" onClick={() => setShowUnassignedEst(false)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-semibold">닫기 ✕</button>
+            </div>
+            <div className="overflow-auto p-4">
+              <table className="w-full min-w-[900px] border-collapse text-xs">
+                <thead className="sticky top-0 bg-slate-100"><tr>
+                  {['거래처코드','거래처명','EST 금액','EST 기준 담당자','월초관리 담당자','최근 일별이익현황 담당자','확인 사유'].map((head) =>
+                    <th key={head} className="border border-slate-200 px-2 py-2 text-left">{head}</th>)}</tr></thead>
+                <tbody>{unresolvedEstDetails.map((row, index) =>
+                  <tr key={`${row.code}-${index}`}>
+                    <td className="border border-slate-200 px-2 py-2">{row.code}</td>
+                    <td className="border border-slate-200 px-2 py-2">{row.name}</td>
+                    <td className="border border-slate-200 px-2 py-2 text-right font-bold">{won(row.amount)}원</td>
+                    <td className="border border-slate-200 px-2 py-2">{row.manager}</td>
+                    <td className="border border-slate-200 px-2 py-2">{row.masterManager}</td>
+                    <td className="border border-slate-200 px-2 py-2">{row.salesManager}</td>
+                    <td className="border border-slate-200 px-2 py-2 text-amber-700">{row.reason}</td>
+                  </tr>)}</tbody>
+              </table>
+              <p className="mt-3 text-xs text-slate-500">최근 일별이익현황 담당자는 현재 로드된 당월 매출 자료를 기준으로 표시합니다. 현재 월 자료가 없거나 코드가 다르면 확인되지 않을 수 있습니다. 자동 매핑·데이터 수정은 수행하지 않습니다.</p>
+            </div>
+          </section>
+        </div>, document.body)}
       <style jsx global>{`
         /* 대시보드 매출 비교 요약 전용 헤더: 공통 table th/가상요소 스타일과 완전히 분리 */
         .sales-report-root[data-active="대시보드"] table.dashboard-comparison-table > thead > tr > th {
@@ -9797,6 +11047,7 @@ function Dashboard({
         <div className="mb-3 flex items-end gap-2">
           <h2 className="text-[15px] font-black text-slate-900">매출 비교 요약</h2>
           <span className="text-[10px] font-bold text-slate-400">(단위: 원)</span>
+          {isAdmin && <button type="button" onClick={openTargetEditor} className="ml-auto rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[11px] font-extrabold text-blue-700 hover:bg-blue-100">⚙ Target 수정</button>}
         </div>
         <div className="overflow-auto rounded-xl border border-slate-200">
           <table className="dashboard-comparison-table w-full min-w-[1180px] border-separate border-spacing-0 text-center text-[11px]">
@@ -9806,7 +11057,7 @@ function Dashboard({
                 <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">전년동월 매출</span></th>
                 <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">전월매출</span></th>
                 <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">당일까지 매출</span></th>
-                <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">Time gone</span></th>
+                <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">전월 Time Gone 대비</span></th>
                 <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">당월 전체 매출</span></th>
                 <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">EST (당월)</span></th>
                 <th className="border-r border-slate-600 px-3 py-2.5"><span className="dashboard-comparison-header-label">EST 대비</span></th>
@@ -9838,7 +11089,7 @@ function Dashboard({
                 <td className="border-r border-slate-200 px-3 py-3 font-black">{won(comparisonTotal.prevYearSales)}</td>
                 <td className="border-r border-slate-200 px-3 py-3 font-black">{won(comparisonTotal.prevMonthSales)}</td>
                 <td className="border-r border-slate-200 px-3 py-3 font-black text-blue-600">{won(comparisonTotal.currentSales)}</td>
-                <td className="border-r border-slate-200 px-3 py-3 font-black">{pct(timeGone.timeGoneRate)}</td>
+                <td className="border-r border-slate-200 px-3 py-3 font-black">{pct(comparisonTotal.timeGoneRate)}</td>
                 <td className="border-r border-slate-200 px-3 py-3 font-black text-blue-600">{won(comparisonTotal.fullSales)}</td>
                 <td className="border-r border-slate-200 px-3 py-3 font-black">{won(comparisonTotal.est)}</td>
                 <td className="border-r border-slate-200 px-3 py-3 font-black">{pct(comparisonTotal.est ? (comparisonTotal.currentSales / comparisonTotal.est) * 100 : 0)}</td>
@@ -9852,10 +11103,22 @@ function Dashboard({
         </div>
       </section>
 
+      {isAdmin && targetEditOpen && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) setTargetEditOpen(false); }}>
+          <div role="dialog" aria-modal="true" aria-label="Target 수정" className="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between"><h3 className="text-lg font-black">{month} Target 수정</h3><button type="button" onClick={() => setTargetEditOpen(false)} className="text-sm font-bold text-slate-500">닫기 ✕</button></div>
+            <p className="text-xs text-slate-500">매장·비매장 월별 Target을 수정합니다. 기존 매출과 EST는 변경되지 않습니다.</p>
+            <label className="block text-sm font-bold">매장 Target (원)<input type="text" inputMode="numeric" value={draftStoreTarget} onChange={(e) => setDraftStoreTarget(e.target.value.replace(/[^0-9,]/g, ""))} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right" /></label>
+            <label className="block text-sm font-bold">비매장 Target (원)<input type="text" inputMode="numeric" value={draftNonStoreTarget} onChange={(e) => setDraftNonStoreTarget(e.target.value.replace(/[^0-9,]/g, ""))} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right" /></label>
+            <div className="flex justify-end gap-2"><button type="button" onClick={() => setTargetEditOpen(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-bold">취소</button><button type="button" onClick={saveTargetEditor} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white">저장</button></div>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-[1.32fr_0.86fr_0.86fr] items-start gap-4">
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           <div className="px-4 pb-2 pt-4">
-            <h2 className="text-[15px] font-black text-slate-900">담당자별 매출 현황 <span className="text-[10px] font-bold text-slate-400">(당월 전체 매출 기준)</span></h2>
+            <h2 className="text-[15px] font-black text-slate-900">담당자별 매출 현황 <span className="text-[10px] font-bold text-slate-400">(당일까지 매출 기준)</span></h2>
           </div>
           <div className="px-3 pb-3">
             <table className="w-full border-separate border-spacing-0 text-[11px]">
@@ -9865,7 +11128,11 @@ function Dashboard({
               <tbody>
                 {managerRows.map((row) => (
                   <tr key={row.manager} className="border-t border-slate-100">
-                    <td className="border-t border-slate-100 px-3 py-2.5 font-black text-slate-800">{row.manager}</td>
+                    <td className="border-t border-slate-100 px-3 py-2.5 font-black text-slate-800">{row.manager === "담당자 확인 필요" ? (
+                      <button type="button" onClick={() => setShowUnassignedEst(true)}
+                        className="cursor-pointer text-blue-700 underline underline-offset-2 hover:text-blue-900"
+                        title="EST 미배정 거래처 상세 보기">{row.manager} ↗</button>
+                    ) : row.manager}</td>
                     <td className="border-t border-slate-100 px-3 py-2.5 text-right font-bold">{won(row.storeSales)}원</td>
                     <td className="border-t border-slate-100 px-3 py-2.5 text-right font-bold">{won(row.nonStoreSales)}원</td>
                     <td className="border-t border-slate-100 px-3 py-2.5 text-right font-black">{won(row.totalSales)}원</td>
@@ -10224,6 +11491,17 @@ function itemCostPriceTimeline(points: ItemCostPricePoint[]) {
 function itemStoreMatches(store: Store, search: string) {
   const q = search.trim().toLowerCase();
   if (!q) return true;
+
+  // 현재 사용 중인 담당자 이니셜을 정확히 입력한 경우에는
+  // 거래처명/브랜드 등에 같은 영문 조합이 있어도 담당자만 정확 일치시킵니다.
+  const managerQuery = normalizeManagerCode(search);
+  const managerCodes = new Set(
+    INITIAL_MANAGER_CONFIGS.map((manager) => normalizeManagerCode(manager.name)),
+  );
+  if (managerCodes.has(managerQuery)) {
+    return normalizeManagerCode(store.manager) === managerQuery;
+  }
+
   return [
     store.brand,
     store.code,
@@ -10466,16 +11744,50 @@ function ItemAnalysis({
     setSelectedItemCode("");
   }
   const normalizedSearch = search.trim().toLowerCase();
+
+  // 거래처별 상세의 담당자는 기준정보에 남아 있는 과거 담당자가 아니라
+  // 현재 불러온 일별이익현황 중 해당 거래처의 가장 최근 매출행 담당자를 사용합니다.
+  const latestManagerByStoreCode = useMemo(() => {
+    const latest = new Map<string, { date: string; manager: string }>();
+
+    sales
+      .filter((row) => row.period === "current" && norm(row.storeCode))
+      .forEach((row) => {
+        const manager = normalizeManagerCode(row.manager);
+        if (!manager) return;
+        const date = norm(row.saleDate);
+        const previous = latest.get(row.storeCode);
+        if (!previous || date >= previous.date) {
+          latest.set(row.storeCode, { date, manager });
+        }
+      });
+
+    return new Map(
+      Array.from(latest.entries()).map(([storeCode, value]) => [storeCode, value.manager]),
+    );
+  }, [sales]);
+
+  const detailStores = useMemo(
+    () =>
+      stores.map((store) => ({
+        ...store,
+        manager:
+          latestManagerByStoreCode.get(store.code) ||
+          normalizeManagerCode(store.manager),
+      })),
+    [stores, latestManagerByStoreCode],
+  );
+
   const storeByCode = useMemo(
-    () => new Map(stores.map((s) => [s.code, s])),
-    [stores],
+    () => new Map(detailStores.map((s) => [s.code, s])),
+    [detailStores],
   );
   const activeStores = useMemo(
     () =>
-      stores.filter(
+      detailStores.filter(
         (s) => s.status !== "거래종료" && itemStoreMatches(s, normalizedSearch),
       ),
-    [stores, normalizedSearch],
+    [detailStores, normalizedSearch],
   );
   const selectedStore = storeByCode.get(selectedStoreCode);
 
@@ -11381,6 +12693,8 @@ function ItemShipmentAnalysis({
   const [categoryFilter, setCategoryFilter] = useState("전체");
   const [profitRateFilter, setProfitRateFilter] = useState("전체");
   const [newItemFilter, setNewItemFilter] = useState<"전체" | "당월 신규">("전체");
+  const [detailManagerFilter, setDetailManagerFilter] = useState("전체");
+  const [detailChannelFilter, setDetailChannelFilter] = useState("전체");
 
   useEffect(() => {
     setAnalysisStart(monthStart(month));
@@ -11389,6 +12703,8 @@ function ItemShipmentAnalysis({
     setCategoryFilter("전체");
     setProfitRateFilter("전체");
     setNewItemFilter("전체");
+    setDetailManagerFilter("전체");
+    setDetailChannelFilter("전체");
   }, [month, date]);
 
   const currentStart =
@@ -11534,6 +12850,7 @@ function ItemShipmentAnalysis({
           currentProfitRate,
           prevMonthSaleUnitPrice,
           currentSaleUnitPrice,
+          salesChange: itemMetricRate(r.current.sales, r.prevMonth.sales),
           profitRateChange: currentProfitRate - prevMonthProfitRate,
         };
       })
@@ -11618,6 +12935,7 @@ function ItemShipmentAnalysis({
       currentUnitCost: current.qty ? current.cost / current.qty : 0,
       prevRate,
       currentRate,
+      salesChange: itemMetricRate(current.sales, prevMonth.sales),
       rateChange: currentRate - prevRate,
       storeCount: new Set(itemRows.flatMap((row) => Array.from(row.storeCodes))).size,
     };
@@ -11727,6 +13045,27 @@ function ItemShipmentAnalysis({
       .sort((a, b) => b.current.sales - a.current.sales);
   }, [sales, selectedItemCode, storeByCode, currentStart, currentEnd, prevStart, prevEnd]);
 
+  useEffect(() => {
+    setDetailManagerFilter("전체");
+    setDetailChannelFilter("전체");
+  }, [selectedItemCode]);
+
+  const detailManagerOptions = useMemo(
+    () => Array.from(new Set(storeRows.map((row) => row.manager || "미지정"))).sort((a, b) => a.localeCompare(b, "ko-KR")),
+    [storeRows],
+  );
+  const detailChannelOptions = useMemo(
+    () => Array.from(new Set(storeRows.map((row) => row.channel || "미지정"))).sort((a, b) => a.localeCompare(b, "ko-KR")),
+    [storeRows],
+  );
+  const visibleStoreRows = useMemo(
+    () => storeRows.filter((row) =>
+      (detailManagerFilter === "전체" || (row.manager || "미지정") === detailManagerFilter) &&
+      (detailChannelFilter === "전체" || (row.channel || "미지정") === detailChannelFilter),
+    ),
+    [storeRows, detailManagerFilter, detailChannelFilter],
+  );
+
   function applySearch() {
     setSearch(searchDraft.trim());
     setSelectedItemCode("");
@@ -11800,29 +13139,30 @@ function ItemShipmentAnalysis({
             <div className="item-profit-scroll">
               <table className="item-profit-table text-center text-black whitespace-nowrap">
                 <colgroup>
-                  <col style={{ width: "5%" }} />
-                  <col style={{ width: "16.5%" }} />
-                  <col style={{ width: "6%" }} />
-                  <col style={{ width: "4%" }} />
-                  <col style={{ width: "6.5%" }} />
-                  <col style={{ width: "6%" }} />
-                  <col style={{ width: "6.5%" }} />
-                  <col style={{ width: "4.5%" }} />
-                  <col style={{ width: "7%" }} />
-                  <col style={{ width: "6.5%" }} />
-                  <col style={{ width: "6%" }} />
-                  <col style={{ width: "6.5%" }} />
-                  <col style={{ width: "5%" }} />
-                  <col style={{ width: "4.5%" }} />
-                  <col style={{ width: "5%" }} />
-                  <col style={{ width: "7.5%" }} />
+                  <col data-col-index="0" style={{ width: "82px" }} />
+                  <col data-col-index="1" style={{ width: "272px" }} />
+                  <col data-col-index="2" style={{ width: "99px" }} />
+                  <col data-col-index="3" style={{ width: "66px" }} />
+                  <col data-col-index="4" style={{ width: "107px" }} />
+                  <col data-col-index="5" style={{ width: "99px" }} />
+                  <col data-col-index="6" style={{ width: "107px" }} />
+                  <col data-col-index="7" style={{ width: "74px" }} />
+                  <col data-col-index="8" style={{ width: "115px" }} />
+                  <col data-col-index="9" style={{ width: "107px" }} />
+                  <col data-col-index="10" style={{ width: "99px" }} />
+                  <col data-col-index="11" style={{ width: "107px" }} />
+                  <col data-col-index="12" style={{ width: "82px" }} />
+                  <col data-col-index="13" style={{ width: "82px" }} />
+                  <col data-col-index="14" style={{ width: "74px" }} />
+                  <col data-col-index="15" style={{ width: "82px" }} />
+                  <col data-col-index="16" style={{ width: "124px" }} />
                 </colgroup>
                 <thead>
                   <tr className="bg-slate-100">
-                    <th rowSpan={2} className="bg-white px-2 py-2 font-bold text-black">품목코드</th>
-                    <th rowSpan={2} className="bg-white px-3 py-2 font-bold text-black">품목명</th>
-                    <th rowSpan={2} className="bg-white px-2 py-2 font-bold text-black">규격</th>
-                    <th rowSpan={2} className="bg-white px-1 py-2 text-[11px] font-bold text-black">
+                    <th rowSpan={2} data-col-index="0" className="bg-white px-2 py-2 font-bold text-black">품목코드</th>
+                    <th rowSpan={2} data-col-index="1" className="bg-white px-3 py-2 font-bold text-black">품목명</th>
+                    <th rowSpan={2} data-col-index="2" className="bg-white px-2 py-2 font-bold text-black">규격</th>
+                    <th rowSpan={2} data-col-index="3" className="bg-white px-1 py-2 text-[11px] font-bold text-black">
                       <div className="flex w-full flex-col items-center gap-1">
                         <span>카테고리</span>
                         <select
@@ -11839,7 +13179,7 @@ function ItemShipmentAnalysis({
                         </select>
                       </div>
                     </th>
-                    <th rowSpan={2} className="bg-amber-50 px-1 py-2 font-bold text-amber-900">
+                    <th rowSpan={2} data-col-index="4" className="bg-amber-50 px-1 py-2 font-bold text-amber-900">
                       <div className="flex w-full flex-col items-center gap-1">
                         <span>신규여부</span>
                         <select
@@ -11857,19 +13197,20 @@ function ItemShipmentAnalysis({
                     </th>
                     <th colSpan={4} className="bg-[#F3FAFD] px-3 py-1 text-[15px] font-extrabold text-black">전월</th>
                     <th colSpan={4} className="bg-[#FFF7FA] px-3 py-1 text-[15px] font-extrabold text-black">당월</th>
-                    <th rowSpan={2} className="bg-[#FFF9F3] px-1 py-2 font-bold text-black">이익률변동</th>
-                    <th rowSpan={2} className="bg-white px-1 py-2 font-bold text-black">사용 거래처 수</th>
-                    <th rowSpan={2} className="bg-white px-2 py-2 font-bold text-black">상세</th>
+                    <th rowSpan={2} data-col-index="13" className="bg-[#F6FBFF] px-1 py-2 font-bold text-black">매출변동</th>
+                    <th rowSpan={2} data-col-index="14" className="bg-[#FFF9F3] px-1 py-2 font-bold text-black">이익률변동</th>
+                    <th rowSpan={2} data-col-index="15" className="bg-white px-1 py-2 font-bold text-black">사용 거래처 수</th>
+                    <th rowSpan={2} data-col-index="16" className="bg-white px-2 py-2 font-bold text-black">상세</th>
                   </tr>
                   <tr>
-                    <th className="bg-[#F3FAFD] px-2 py-2 font-bold text-black">매출</th>
-                    <th className="bg-[#F3FAFD] px-2 py-2 font-bold text-black">매입단가</th>
-                    <th className="bg-[#F3FAFD] px-2 py-2 text-[14px] font-bold text-black">이익금액</th>
-                    <th className="bg-[#F3FAFD] px-1 py-2 font-bold text-black">이익률</th>
-                    <th className="bg-[#FFF7FA] px-2 py-2 font-bold text-black">매출</th>
-                    <th className="bg-[#FFF7FA] px-2 py-2 font-bold text-black">매입단가</th>
-                    <th className="bg-[#FFF7FA] px-2 py-2 text-[14px] font-bold text-black">이익금액</th>
-                    <th className="bg-[#FFF7FA] px-1 py-1 font-bold text-black">
+                    <th data-col-index="5" className="bg-[#F3FAFD] px-2 py-2 font-bold text-black">매출</th>
+                    <th data-col-index="6" className="bg-[#F3FAFD] px-2 py-2 font-bold text-black">매입단가</th>
+                    <th data-col-index="7" className="bg-[#F3FAFD] px-2 py-2 text-[14px] font-bold text-black">이익금액</th>
+                    <th data-col-index="8" className="bg-[#F3FAFD] px-1 py-2 font-bold text-black">이익률</th>
+                    <th data-col-index="9" className="bg-[#FFF7FA] px-2 py-2 font-bold text-black">매출</th>
+                    <th data-col-index="10" className="bg-[#FFF7FA] px-2 py-2 font-bold text-black">매입단가</th>
+                    <th data-col-index="11" className="bg-[#FFF7FA] px-2 py-2 text-[14px] font-bold text-black">이익금액</th>
+                    <th data-col-index="12" className="bg-[#FFF7FA] px-1 py-1 font-bold text-black">
                       <div className="flex w-full flex-col items-center gap-1">
                         <span>이익률</span>
                         <select
@@ -11897,6 +13238,9 @@ function ItemShipmentAnalysis({
                     <th className="subtotal-number">{won(subtotal.currentUnitCost)}</th>
                     <th className="subtotal-number">{won(subtotal.current.profit)}</th>
                     <th className="subtotal-number">{pct(subtotal.currentRate)}</th>
+                    <th className={`subtotal-number ${subtotal.salesChange > 0 ? "text-emerald-700" : subtotal.salesChange < 0 ? "text-red-600" : "text-black"}`}>
+                      {itemSignedPct(subtotal.salesChange)}
+                    </th>
                     <th className={`subtotal-number ${subtotal.rateChange > 0 ? "text-emerald-700" : subtotal.rateChange < 0 ? "text-red-600" : "text-black"}`}>
                       {itemSignedPct(subtotal.rateChange)}
                     </th>
@@ -11912,7 +13256,7 @@ function ItemShipmentAnalysis({
                         className="item-name-cell px-1.5 py-2 text-left text-[10px] font-semibold leading-tight tracking-[-0.03em]"
                         title={r.itemName}
                       >
-                        {r.itemName}
+                        <div className="item-name-two-line">{r.itemName}</div>
                       </td>
                       <td
                         className="px-1.5 py-2 text-center text-[10px] font-semibold"
@@ -11934,6 +13278,9 @@ function ItemShipmentAnalysis({
                       <td className="item-profit-number-cell p-2">{won(r.currentUnitCost)}</td>
                       <td className="item-profit-number-cell p-2 font-bold">{won(r.current.profit)}</td>
                       <td className={`item-profit-number-cell p-2 font-extrabold ${profitAlertClass("itemAnalysis", r.currentProfitRate)}`}>{profitAlertPrefix("itemAnalysis", r.currentProfitRate)}{pct(r.currentProfitRate)}</td>
+                      <td className={`item-profit-number-cell p-2 font-extrabold ${r.salesChange > 0 ? "text-emerald-700" : r.salesChange < 0 ? "text-red-600" : "text-black"}`}>
+                        {itemSignedPct(r.salesChange)}
+                      </td>
                       <td className={`item-profit-number-cell p-2 font-extrabold ${r.profitRateChange > 0 ? "text-emerald-700" : r.profitRateChange < 0 ? "text-red-600" : "text-black"}`}>
                         {itemSignedPct(r.profitRateChange)}
                       </td>
@@ -11950,14 +13297,14 @@ function ItemShipmentAnalysis({
                   ))}
                   {!itemRows.length && (
                     <tr>
-                      <td colSpan={14} className="p-8 text-center text-black">
+                      <td colSpan={17} className="p-8 text-center text-black">
                         표시할 품목이 없습니다.
                       </td>
                     </tr>
                   )}
                   {!!itemRows.length && (
                     <tr aria-hidden="true">
-                      <td colSpan={14} className="h-20 border-0 bg-white p-0" />
+                      <td colSpan={17} className="h-20 border-0 bg-white p-0" />
                     </tr>
                   )}
                 </tbody>
@@ -11976,6 +13323,7 @@ function ItemShipmentAnalysis({
               </div>
               <div className="mt-1 text-xs text-black">
                 품목코드 {selectedItem.itemCode} / 선택 기간 기준 거래처별 매출·이익입니다.
+                <span className="ml-2 font-semibold text-blue-700">필터 결과 {visibleStoreRows.length.toLocaleString("ko-KR")}개 거래처</span>
               </div>
             </div>
             <button
@@ -11991,8 +13339,36 @@ function ItemShipmentAnalysis({
                 <tr>
                   <PopupTh>거래처코드</PopupTh>
                   <PopupTh>거래처명</PopupTh>
-                  <PopupTh>담당자</PopupTh>
-                  <PopupTh>채널</PopupTh>
+                  <PopupTh>
+                    <div className="flex min-w-[110px] flex-col items-center gap-1">
+                      <span>담당자</span>
+                      <select
+                        value={detailManagerFilter}
+                        onChange={(e) => setDetailManagerFilter(e.target.value)}
+                        className="w-full rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] font-semibold text-black"
+                      >
+                        <option value="전체">전체</option>
+                        {detailManagerOptions.map((manager) => (
+                          <option key={manager} value={manager}>{manager}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </PopupTh>
+                  <PopupTh>
+                    <div className="flex min-w-[110px] flex-col items-center gap-1">
+                      <span>채널</span>
+                      <select
+                        value={detailChannelFilter}
+                        onChange={(e) => setDetailChannelFilter(e.target.value)}
+                        className="w-full rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] font-semibold text-black"
+                      >
+                        <option value="전체">전체</option>
+                        {detailChannelOptions.map((channel) => (
+                          <option key={channel} value={channel}>{channel}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </PopupTh>
                   <PopupTh right>전월 판매단가</PopupTh>
                   <PopupTh right>전월매출</PopupTh>
                   <PopupTh right>전월이익금액</PopupTh>
@@ -12002,13 +13378,15 @@ function ItemShipmentAnalysis({
                   <PopupTh right>당월 매입가</PopupTh>
                   <PopupTh right>당월이익금액</PopupTh>
                   <PopupTh right>당월이익률</PopupTh>
+                  <PopupTh right>매출변동</PopupTh>
                   <PopupTh right>이익률변동</PopupTh>
                 </tr>
               </thead>
               <tbody>
-                {storeRows.map((r) => {
+                {visibleStoreRows.map((r) => {
                   const prevRate = itemMarginRate(r.prevMonth);
                   const currentRate = itemMarginRate(r.current);
+                  const salesChange = itemMetricRate(r.current.sales, r.prevMonth.sales);
                   const change = currentRate - prevRate;
                   return (
                     <tr key={r.storeCode} className="hover:bg-blue-50">
@@ -12040,15 +13418,18 @@ function ItemShipmentAnalysis({
                       </td>
                       <td className="border border-slate-300 p-2 text-right font-bold">{won(r.current.profit)}</td>
                       <td className="border border-slate-300 p-2 text-right font-extrabold">{pct(currentRate)}</td>
+                      <td className={`border border-slate-300 p-2 text-right font-extrabold ${salesChange > 0 ? "text-emerald-700" : salesChange < 0 ? "text-red-600" : "text-black"}`}>
+                        {itemSignedPct(salesChange)}
+                      </td>
                       <td className={`border border-slate-300 p-2 text-right font-extrabold ${change > 0 ? "text-emerald-700" : change < 0 ? "text-red-600" : "text-black"}`}>
                         {itemSignedPct(change)}
                       </td>
                     </tr>
                   );
                 })}
-                {!storeRows.length && (
+                {!visibleStoreRows.length && (
                   <tr>
-                    <td colSpan={14} className="border border-slate-300 p-8 text-center text-black">
+                    <td colSpan={15} className="border border-slate-300 p-8 text-center text-black">
                       표시할 거래처가 없습니다.
                     </td>
                   </tr>
@@ -12144,6 +13525,39 @@ function ItemCompareCard({
   );
 }
 
+
+// Compact clickable name, with history stored on the existing store master.
+function StoreNameHistoryLink({ name, store }: { name: string; store?: Store }) {
+  const [open, setOpen] = useState(false);
+  if (!store) return <>{name}</>;
+  const entries = (store.history || []).filter((entry) => entry.content.startsWith("거래처명 변경:"));
+  return <>
+    <button type="button" className="font-inherit text-inherit hover:underline" title="거래처명 변경 이력" onClick={() => setOpen(true)}>{name}</button>
+    {open && typeof document !== "undefined" && createPortal(
+      <div
+        className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 p-4"
+        style={{ position: "fixed", inset: 0, zIndex: 2147483647, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, backgroundColor: "rgba(0, 0, 0, 0.40)" }}
+        onClick={() => setOpen(false)}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="거래처명 변경 이력"
+          className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-xl bg-white p-5 text-left shadow-2xl"
+          style={{ position: "relative", display: "block", flex: "0 1 512px", width: "100%", maxWidth: 512, maxHeight: "85vh", overflowY: "auto", boxSizing: "border-box", padding: 20, borderRadius: 12, backgroundColor: "#ffffff", color: "#0f172a", textAlign: "left", boxShadow: "0 24px 60px rgba(0,0,0,0.28)", opacity: 1, visibility: "visible" }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="flex items-center justify-between"><strong className="text-base text-slate-900">거래처명 변경 이력</strong><button type="button" onClick={() => setOpen(false)} className="text-slate-500">닫기 ×</button></div>
+          <p className="mt-2 text-xs text-slate-500">거래처코드: {store.code} · 현재명: {store.name}</p>
+          {entries.length ? <div className="mt-3 space-y-2">{entries.map((entry) => <div key={entry.id} className="rounded-lg border border-slate-200 p-3 text-xs text-slate-700"><div className="text-slate-400">{entry.createdAt.slice(0, 10)}</div>{entry.content}</div>)}</div>
+            : <p className="mt-4 text-xs text-slate-500">아직 기록된 이름 변경 이력이 없습니다. 이전에 발생한 변경은 자동 복원되지 않습니다.</p>}
+        </div>
+      </div>,
+      document.body,
+    )}
+  </>;
+}
+
 function SalesStatus({
   stores,
   sales,
@@ -12153,6 +13567,8 @@ function SalesStatus({
   date,
   timeGone,
   codeMappings,
+  totalStoreMasterCodes,
+  managerConfigs,
   compact = false,
   defaultView = "거래처별",
 }: {
@@ -12164,6 +13580,8 @@ function SalesStatus({
   date: string;
   timeGone: ReturnType<typeof getTimeGone>;
   codeMappings: StoreCodeMapping[];
+  totalStoreMasterCodes: string[];
+  managerConfigs: ManagerConfig[];
   compact?: boolean;
   defaultView?: SalesView;
 }) {
@@ -12186,11 +13604,11 @@ function SalesStatus({
     key: SalesStatusSortKey;
     direction: SortDirection;
   }>({ key: "currentSales", direction: "desc" });
-  const [inactiveOpen, setInactiveOpen] = useState(false);
   const [orderDateFilter, setOrderDateFilter] = useState<
-    "all" | "check7" | "no30"
+    "all" | "check7" | "check14"
   >("all");
   const [hideEndedStores, setHideEndedStores] = useState(false);
+  const [showPastOnlyEndedStores, setShowPastOnlyEndedStores] = useState(false);
   const [channelTypeFilter, setChannelTypeFilter] = useState<"all" | "store" | "nonStore">("all");
   const [newStoreFilter, setNewStoreFilter] = useState<"all" | "new">("all");
   const [managerColumnFilter, setManagerColumnFilter] = useState("all");
@@ -12217,6 +13635,63 @@ function SalesStatus({
 
   const normalizedSearch = search.trim().toLowerCase();
   const stMap = storeMap(stores);
+  // 사업자번호의 표준 하이픈(000-00-00000)만 제거합니다.
+  // 지점별 구분 코드(예: 4678601074-1)는 다른 거래처이므로 병합하지 않습니다.
+  const canonicalBusinessCode = (value: unknown) => {
+    const code = norm(value);
+    return /^\d{3}-\d{2}-\d{5}$/.test(code) ? code.replace(/-/g, "") : code;
+  };
+  const masterByBusinessCode = useMemo(() => {
+    const byCode = new Map<string, Store>();
+    const ambiguous = new Set<string>();
+    stores.forEach((store) => {
+      const key = canonicalBusinessCode(store.code);
+      if (!key) return;
+      const existing = byCode.get(key);
+      if (existing && existing.code !== store.code) ambiguous.add(key);
+      else if (!existing) byCode.set(key, store);
+    });
+    ambiguous.forEach((key) => byCode.delete(key));
+    return byCode;
+  }, [stores]);
+  const findMasterStore = (code: unknown): Store | undefined => {
+    const exact = stMap.get(norm(code));
+    if (exact) return exact;
+    return masterByBusinessCode.get(canonicalBusinessCode(code));
+  };
+  // 월초관리 > 총 거래처 리스트에서 실제로 보이는 사업자번호 목록을
+  // 매출현황의 최종 표시 기준으로 사용합니다.
+  const totalStoreMasterCodeSet = useMemo(
+    () => new Set((totalStoreMasterCodes || []).map((code) => canonicalBusinessCode(code)).filter(Boolean)),
+    [totalStoreMasterCodes],
+  );
+  // 거래처 리스트에서 "매출 이관"을 완료한 기존 코드는 매출현황에서 완전히 숨깁니다.
+  // 이관 이력은 codeMappings에 "매출 이관 완료" 메모로 저장됩니다.
+  const migratedOldCodes = useMemo(
+    () => new Set(
+      codeMappings
+        .filter((mapping) => isConfirmedStoreCodeMigration(mapping))
+        .map((mapping) => norm(mapping.oldCode))
+        .filter(Boolean),
+    ),
+    [codeMappings],
+  );
+
+  // 이전 거래처코드 -> 현재 거래처코드 매핑이 존재하면 기존 코드는
+  // 월초관리 총 거래처 리스트와 동일하게 "과거 코드"로 취급합니다.
+  // 매출 이관 완료 메모가 없는 전년동월 비교용 매핑도 마스터 행으로 다시 나타나지 않게 합니다.
+  const supersededStoreCodes = useMemo(
+    () => new Set(
+      codeMappings
+        .filter((mapping) => {
+          const oldCode = norm(mapping.oldCode);
+          const currentCode = norm(mapping.currentCode);
+          return Boolean(oldCode && currentCode && oldCode !== currentCode);
+        })
+        .map((mapping) => norm(mapping.oldCode)),
+    ),
+    [codeMappings],
+  );
 
   const toggleSelectedManager = (manager: string) => {
     setSelectedManagers((prev) =>
@@ -12268,11 +13743,23 @@ function SalesStatus({
     return map;
   }, [currentCanonicalStores]);
 
+  const manualMappingByOldCode = useMemo(() => {
+    const map = new Map<string, StoreCodeMapping[]>();
+    codeMappings.forEach((mapping) => {
+      const key = norm(mapping.oldCode);
+      if (!key) return;
+      const list = map.get(key);
+      if (list) list.push(mapping);
+      else map.set(key, [mapping]);
+    });
+    return map;
+  }, [codeMappings]);
+
   const findManualMapping = (code: string, name: string) => {
     const codeKey = norm(code);
     const nameKey = normalizeStoreNameKey(name);
-    return codeMappings.find((m) => {
-      if (norm(m.oldCode) !== codeKey) return false;
+    const candidates = manualMappingByOldCode.get(codeKey) || [];
+    return candidates.find((m) => {
       const mappedOldNameKey = normalizeStoreNameKey(m.oldName);
       return !mappedOldNameKey || mappedOldNameKey === nameKey;
     });
@@ -12280,13 +13767,16 @@ function SalesStatus({
 
   const uploadedStoreInfo = (r: SalesRecord) => {
     const mappedStore = stMap.get(r.storeCode);
+    const uploadedChannel = norm(r.channel);
+    const uploadedStoreType = norm(r.storeType);
+    const uploadedManager = normalizeManagerCode(r.manager);
     return {
-      code: mappedStore?.code || r.storeCode || "미지정",
-      // 매출현황에 표시하는 거래처명은 업로드 매출 원장의 값만 사용합니다.
-      name: norm(r.storeName),
-      channel: mappedStore?.channel || r.channel || "미지정",
-      manager: mappedStore?.manager || r.manager || "미지정",
-      storeType: mappedStore?.storeType || r.storeType || "비매장",
+      code: r.storeCode || mappedStore?.code || "미지정",
+      // 매출현황도 일별이익현황의 거래처명/담당자/채널(매장구분)을 최우선으로 사용합니다.
+      name: norm(r.storeName) || mappedStore?.name || r.storeCode || "미지정",
+      channel: uploadedChannel || uploadedStoreType || mappedStore?.channel || "미지정",
+      manager: uploadedManager || mappedStore?.manager || "미지정",
+      storeType: uploadedStoreType || uploadedChannel || mappedStore?.storeType || "비매장",
       brand: displayBrand(mappedStore?.brand || r.brand),
       status: mappedStore?.status || ("거래중" as const),
       originalCode: r.storeCode,
@@ -12294,7 +13784,7 @@ function SalesStatus({
     };
   };
 
-  const resolveRecord = (r: SalesRecord) => {
+  const resolveRecordUncached = (r: SalesRecord) => {
     if (r.period === "prevYear" || r.period === "prevMonth") {
       const manual = findManualMapping(r.storeCode, r.storeName);
       if (manual?.currentCode) {
@@ -12316,6 +13806,20 @@ function SalesStatus({
         };
       }
 
+      const canonicalMaster = findMasterStore(r.storeCode);
+      if (canonicalMaster) {
+        return {
+          ...resolveStoreInfo(canonicalMaster.code, canonicalMaster.name, canonicalMaster, stores),
+          name: canonicalMaster.name,
+          manager: canonicalMaster.manager,
+          storeType: canonicalMaster.storeType,
+          channel: canonicalMaster.channel,
+          brand: displayBrand(canonicalMaster.brand),
+          status: canonicalMaster.status,
+          originalCode: r.storeCode,
+          originalName: r.storeName,
+        };
+      }
       const byCode = currentByCode.get(norm(r.storeCode));
       const byName = currentByName.get(normalizeStoreNameKey(r.storeName));
       const autoTarget = byCode || byName;
@@ -12330,6 +13834,20 @@ function SalesStatus({
       return uploadedStoreInfo(r);
     }
 
+    const master = findMasterStore(r.storeCode);
+    if (master) {
+      return {
+        ...resolveStoreInfo(master.code, master.name, master, stores),
+        name: master.name,
+        manager: master.manager,
+        storeType: master.storeType,
+        channel: master.channel,
+        brand: displayBrand(master.brand),
+        status: master.status,
+        originalCode: r.storeCode,
+        originalName: r.storeName,
+      };
+    }
     const resolved = resolveStoreInfo(
       r.storeCode,
       r.storeName,
@@ -12343,6 +13861,16 @@ function SalesStatus({
     );
     return { ...resolved, name: norm(r.storeName) };
   };
+
+
+  const resolvedRecordCache = useMemo(() => {
+    const cache = new Map<SalesRecord, ReturnType<typeof resolveRecordUncached>>();
+    sales.forEach((record) => cache.set(record, resolveRecordUncached(record)));
+    return cache;
+  }, [sales, stores, codeMappings, currentByCode, currentByName, manualMappingByOldCode]);
+
+  const resolveRecord = (r: SalesRecord) =>
+    resolvedRecordCache.get(r) || resolveRecordUncached(r);
 
   const filterByStoreSearch = (s: SalesRecord) => {
     if (!normalizedSearch) return true;
@@ -12378,8 +13906,33 @@ function SalesStatus({
     );
   };
 
-  const shouldIncludeRecord = (s: SalesRecord) =>
-    !hideEndedStores || resolveRecord(s).status !== "거래종료";
+  const shouldIncludeRecord = (s: SalesRecord) => {
+    const rawCode = norm(s.storeCode);
+    if (migratedOldCodes.has(rawCode)) return false;
+
+    // 총 거래처 리스트의 코드 스냅샷이 있으면 그것을 최우선 기준으로 사용합니다.
+    // 현재 행은 총 거래처 리스트에 없는 코드를 절대 별도 거래처로 만들지 않습니다.
+    if (totalStoreMasterCodeSet.size > 0 && s.period === "current") {
+      if (!rawCode || !totalStoreMasterCodeSet.has(canonicalBusinessCode(rawCode))) return false;
+    }
+    // 이전 코드로 등록된 거래처가 stores 설정에 아직 남아 있어도
+    // 당월 매출현황에서는 별도 거래처로 다시 만들지 않습니다.
+    if (s.period === "current" && supersededStoreCodes.has(rawCode)) return false;
+
+    // 매출현황은 월초관리 > 총 거래처 리스트에 남아 있는 현재 거래처만 표시합니다.
+    // 매출 이관으로 총 거래처 리스트에서 제거된 예전 코드는, D1/브라우저 캐시에
+    // 과거 행이 남아 있더라도 매출현황에 다시 나타나지 않게 합니다.
+    if (rawCode && !findMasterStore(rawCode)) {
+      if (s.period === "current") return false;
+
+      // 전월/전년동월 비교행은 명시적으로 현재 코드에 매핑된 경우에만 유지합니다.
+      const manual = findManualMapping(s.storeCode, s.storeName);
+      const mappedCurrentCode = norm(manual?.currentCode);
+      if (!mappedCurrentCode || !stMap.has(mappedCurrentCode)) return false;
+    }
+
+    return !hideEndedStores || resolveRecord(s).status !== "거래종료";
+  };
 
   const current = sales.filter(
     (s) =>
@@ -12426,11 +13979,13 @@ function SalesStatus({
 
   const rowLabel = (key: string, records: SalesRecord[]) => {
     if (!isStoreListView) return key || "미지정";
+    const canonicalStore = stMap.get(key);
+    if (canonicalStore) return canonicalStore.name;
     const uploadedName = records.find((record) => norm(record.storeName))?.storeName;
     if (uploadedName) return norm(uploadedName);
-    if (view === "거래처별") return "";
     const first = records[0];
     if (first) return resolveRecord(first).name;
+    // 선택 월에 매출이 없어도 거래처 마스터에 남아 있는 거래처는 거래처별 현황에 표시합니다.
     const mapped = stMap.get(key);
     return mapped?.name || key || "미지정";
   };
@@ -12450,7 +14005,8 @@ function SalesStatus({
   const estMap = new Map<string, number>();
   ests
     .filter((e) => {
-      const mappedStore = stMap.get(e.storeCode);
+      if (migratedOldCodes.has(norm(e.storeCode)) || supersededStoreCodes.has(norm(e.storeCode))) return false;
+      const mappedStore = findMasterStore(e.storeCode);
       const resolved = resolveStoreInfo(
         e.storeCode,
         e.storeName,
@@ -12485,7 +14041,7 @@ function SalesStatus({
       );
     })
     .forEach((e) => {
-      const s = stMap.get(e.storeCode);
+      const s = findMasterStore(e.storeCode);
       const resolved = resolveStoreInfo(
         e.storeCode,
         e.storeName,
@@ -12510,16 +14066,20 @@ function SalesStatus({
     ...prevYearMap.keys(),
     ...(view === "거래처별" ? [] : estMap.keys()),
   ]);
-  if (isStoreListView && view !== "거래처별" && !normalizedSearch) {
-    const selectedManagerSet = new Set(selectedManagers);
+  if (isStoreListView) {
     stores
+      .filter((store) => !migratedOldCodes.has(norm(store.code)) && !supersededStoreCodes.has(norm(store.code)))
+      .filter((store) => totalStoreMasterCodeSet.size === 0 || totalStoreMasterCodeSet.has(canonicalBusinessCode(store.code)))
       .filter((store) => !hideEndedStores || store.status === "거래중")
-      .filter(
-        (store) =>
-          view !== "담당자별" ||
-          selectedManagers.length === 0 ||
-          selectedManagerSet.has(store.manager || "미지정"),
-      )
+      .filter((store) => {
+        if (!normalizedSearch) return true;
+        return (
+          norm(store.code).toLowerCase().includes(normalizedSearch) ||
+          norm(store.name).toLowerCase().includes(normalizedSearch)
+        );
+      })
+      // 담당자 선택은 아래 displayRows/summaryRows 단계에서 적용합니다.
+      // 여기서 미리 master rows를 줄이면 담당자 필터를 바꿀 때 core 집계까지 다시 만들어야 합니다.
       .forEach((store) => baseKeySet.add(storeKey(store)));
   }
   const keys = Array.from(baseKeySet).sort();
@@ -12614,7 +14174,7 @@ function SalesStatus({
       group.stores.set(storeId, store);
     });
   ests
-    .filter((record) => record.month === month)
+    .filter((record) => record.month === month && !migratedOldCodes.has(norm(record.storeCode)) && !supersededStoreCodes.has(norm(record.storeCode)))
     .forEach((record) => {
       const mapped = stMap.get(record.storeCode);
       const resolved = resolveStoreInfo(record.storeCode, record.storeName, mapped || {}, stores);
@@ -12645,15 +14205,25 @@ function SalesStatus({
       const prevMonthSales = sum(prevMonthRecords, "salesAmount");
       const prevYearSales = sum(prevYearRecords, "salesAmount");
       const profitAmount = sum(currentRecords, "profitAmount");
-      const profitRate = weightedProfitRate(currentRecords);
+      // 매출현황 이익률은 당일까지 이익금액 / 당일까지 매출 기준으로 통일합니다.
+      const rawProfitRate = currentSales ? (profitAmount / currentSales) * 100 : 0;
+      const profitRate = currentSales < 0 && profitAmount < 0 ? -Math.abs(rawProfitRate) : rawProfitRate;
       const prevMonthRate = prevMonthSales
         ? ((currentSales - prevMonthSales) / prevMonthSales) * 100
         : 0;
       const prevYearRate = prevYearSales
         ? ((currentSales - prevYearSales) / prevYearSales) * 100
         : 0;
-      const prevYearTimeGoneGap = prevYearRate - timeGone.timeGoneRate;
-      const prevMonthTimeGoneGap = prevMonthRate - timeGone.timeGoneRate;
+      // 엑셀 원본 기준: 당일까지 매출 / (비교기간 매출 × Time Gone) × 100
+      const timeGoneRatio = timeGone.timeGoneRate / 100;
+      const prevYearTimeGoneGap =
+        prevYearSales && timeGoneRatio
+          ? (currentSales / (prevYearSales * timeGoneRatio)) * 100
+          : 0;
+      const prevMonthTimeGoneGap =
+        prevMonthSales && timeGoneRatio
+          ? (currentSales / (prevMonthSales * timeGoneRatio)) * 100
+          : 0;
       const est = estMap.get(key) || 0;
       const estRate = est ? (currentSales / est) * 100 : 0;
       const brandProgressMap = new Map<string, {
@@ -12760,7 +14330,18 @@ function SalesStatus({
       const resolvedStores = allRecords.map(resolveRecord);
       const uniqueStoreCount = new Set(resolvedStores.map((store) => store.code || store.name).filter(Boolean)).size;
       const channelValues = Array.from(new Set(resolvedStores.map((store) => store.storeType === "매장" ? "매장" : "비매장")));
-      const channel = channelValues.length === 1 ? channelValues[0] : channelValues.length > 1 ? "혼합" : (firstRecord ? (resolveRecord(firstRecord).storeType === "매장" ? "매장" : "비매장") : "-");
+      const mappedStoreType = stMap.get(key)?.storeType;
+      const channel = channelValues.length === 1
+        ? channelValues[0]
+        : channelValues.length > 1
+          ? "혼합"
+          : firstRecord
+            ? (resolveRecord(firstRecord).storeType === "매장" ? "매장" : "비매장")
+            : mappedStoreType === "매장"
+              ? "매장"
+              : mappedStoreType
+                ? "비매장"
+                : "-";
       const baseLabel = rowLabel(key, allRecords);
       const isNewStore = allRecords.some(isFirstSaleInSelectedMonth);
       return {
@@ -12785,9 +14366,11 @@ function SalesStatus({
         profitAmount,
         profitRate,
         isEndedStore,
-        manager: firstRecord
-          ? resolveRecord(firstRecord).manager || "미지정"
-          : stMap.get(key)?.manager || "미지정",
+        manager: normalizeManagerCode(
+          firstRecord
+            ? resolveRecord(firstRecord).manager
+            : stMap.get(key)?.manager,
+        ) || "미지정",
         lastOrderDate: isStoreListView
           ? lastOrderDateByKey.get(key) || "-"
           : "-",
@@ -12800,52 +14383,81 @@ function SalesStatus({
     .filter((row) => {
       if (!isStoreListView) return true;
       if (orderDateFilter === "check7") return row.daysSinceLastOrder >= 7;
-      if (orderDateFilter === "no30") return row.daysSinceLastOrder >= 30;
+      if (orderDateFilter === "check14") return row.daysSinceLastOrder >= 14;
       return true;
     });
 
+  // 월초관리 stores에 남아 있는 과거 담당자/코드의 마스터 행은
+  // 실제 매출 행과 거래처명이 같아도 key가 달라 0원 중복 행으로 나타날 수 있습니다.
+  // 매출/이익/EST/비교기간 자료가 전혀 없는 행에 한해서만,
+  // 동일한 거래처명이 실거래 행으로 이미 존재하면 목록에서 제외합니다.
+  // 매출 원본, 코드 매핑, 실제 금액이 있는 행은 절대 병합/삭제하지 않습니다.
+  const rowsWithoutEmptyDuplicates = useMemo(() => {
+    const hasAnyActivity = (row: (typeof rows)[number]) =>
+      row.currentSales !== 0 || row.fullMonthSales !== 0 ||
+      row.prevMonthSales !== 0 || row.prevYearSales !== 0 ||
+      row.est !== 0 || row.profitAmount !== 0 ||
+      (row.lastOrderDate !== "-" && Boolean(row.lastOrderDate));
+    const activeNames = new Set(
+      rows.filter(hasAnyActivity).map((row) => normalizeStoreNameKey(row.label)).filter(Boolean),
+    );
+    return rows.filter((row) => {
+      if (!isStoreListView || hasAnyActivity(row)) return true;
+      const nameKey = normalizeStoreNameKey(row.label);
+      return !nameKey || !activeNames.has(nameKey);
+    });
+  }, [rows, isStoreListView]);
+
+  const selectedManagerSet = useMemo(() => new Set(selectedManagers), [selectedManagers]);
+
+  const commonFilteredRows = useMemo(() => {
+    return rowsWithoutEmptyDuplicates.filter((row) => {
+      if (hideEndedStores && isStoreListView && row.isEndedStore) return false;
+      if (channelTypeFilter === "store" && row.channel !== "매장") return false;
+      if (channelTypeFilter === "nonStore" && row.channel !== "비매장") return false;
+      if (newStoreFilter === "new" && !row.isNewStore) return false;
+      if (view === "거래처별" && managerColumnFilter !== "all" &&
+          (normalizeManagerCode(row.manager) || "미지정") !== managerColumnFilter) return false;
+      if (view === "담당자별" && selectedManagerSet.size > 0 &&
+          !selectedManagerSet.has(normalizeManagerCode(row.manager) || "미지정")) return false;
+      return true;
+    });
+  }, [rowsWithoutEmptyDuplicates, hideEndedStores, isStoreListView, channelTypeFilter, newStoreFilter, managerColumnFilter, view, selectedManagerSet]);
+
   const displayRows = useMemo(() => {
-    let nextRows = rows;
-    if (hideEndedStores && isStoreListView)
-      nextRows = nextRows.filter((row) => !row.isEndedStore);
-    if (channelTypeFilter === "store")
-      nextRows = nextRows.filter((row) => row.channel === "매장");
-    if (channelTypeFilter === "nonStore")
-      nextRows = nextRows.filter((row) => row.channel === "비매장");
-    if (newStoreFilter === "new")
-      nextRows = nextRows.filter((row) => row.isNewStore);
-    if (view === "거래처별" && managerColumnFilter !== "all")
-      nextRows = nextRows.filter((row) => (row.manager || "미지정") === managerColumnFilter);
-    if (view === "담당자별" && selectedManagers.length > 0) {
-      const selected = new Set(selectedManagers);
-      nextRows = nextRows.filter((row) =>
-        selected.has(row.manager || "미지정"),
-      );
-    }
-    return nextRows;
-  }, [rows, hideEndedStores, channelTypeFilter, newStoreFilter, managerColumnFilter, view, selectedManagers]);
+    if (showPastOnlyEndedStores || !isStoreListView) return commonFilteredRows;
+    return commonFilteredRows.filter((row) => !(
+      row.isEndedStore &&
+      row.prevYearSales !== 0 &&
+      row.prevMonthSales === 0 &&
+      row.est === 0 &&
+      row.currentSales === 0 &&
+      row.fullMonthSales === 0
+    ));
+  }, [commonFilteredRows, showPastOnlyEndedStores, isStoreListView]);
+
+  // 자동 숨김은 표 행 표시만 제어합니다. 상단 금액 블록은 자동 숨김 전 데이터를 사용합니다.
+  const summaryRows = commonFilteredRows;
+
+  const configuredManagerOptions = useMemo(() => {
+    const ordered = (managerConfigs || [])
+      .filter((config) => config.active !== false)
+      .slice()
+      .sort((a, b) => a.order - b.order)
+      .map((config) => normalizeManagerCode(config.name))
+      .filter(Boolean);
+    return Array.from(new Set(ordered));
+  }, [managerConfigs]);
 
   const managerColumnOptions = useMemo(
-    () => Array.from(new Set(rows.map((row) => row.manager || "미지정"))).sort((a, b) => a.localeCompare(b, "ko-KR")),
-    [rows],
+    () => ["미지정", ...configuredManagerOptions],
+    [configuredManagerOptions],
   );
 
   const managerFilterOptions = useMemo(() => {
     if (view !== "담당자별") return [];
-    const options = new Set<string>();
-    stores.forEach((store) => {
-      if (!hideEndedStores || store.status === "거래중")
-        options.add(store.manager || "미지정");
-    });
-    sales.forEach((row) => {
-      const resolved = resolveRecord(row);
-      if (!hideEndedStores || resolved.status !== "거래종료")
-        options.add(resolved.manager || "미지정");
-    });
-    return Array.from(options)
-      .filter(Boolean)
-      .sort((a, b) => a.localeCompare(b, "ko-KR"));
-  }, [sales, stores, view, hideEndedStores, codeMappings]);
+    return ["미지정", ...configuredManagerOptions];
+  }, [view, configuredManagerOptions]);
 
   const managerStoreRowsByKey = useMemo(() => {
     const managerMap = new Map<
@@ -12999,27 +14611,27 @@ function SalesStatus({
     setDrill({ title: `${view} 전체 · ${drillPeriodLabel(period)}`, rows });
   };
 
-  const filteredCurrentSales = displayRows.reduce(
+  const filteredCurrentSales = summaryRows.reduce(
     (a, b) => a + b.currentSales,
     0,
   );
-  const filteredFullMonthSales = displayRows.reduce(
+  const filteredFullMonthSales = summaryRows.reduce(
     (a, b) => a + b.fullMonthSales,
     0,
   );
-  const filteredPrevMonthSales = displayRows.reduce(
+  const filteredPrevMonthSales = summaryRows.reduce(
     (a, b) => a + b.prevMonthSales,
     0,
   );
-  const filteredPrevYearSales = displayRows.reduce(
+  const filteredPrevYearSales = summaryRows.reduce(
     (a, b) => a + b.prevYearSales,
     0,
   );
-  const filteredProfitAmount = displayRows.reduce(
+  const filteredProfitAmount = summaryRows.reduce(
     (a, b) => a + b.profitAmount,
     0,
   );
-  const filteredEst = displayRows.reduce((a, b) => a + b.est, 0);
+  const filteredEst = summaryRows.reduce((a, b) => a + b.est, 0);
   const filteredPrevYearRate = filteredPrevYearSales
     ? ((filteredCurrentSales - filteredPrevYearSales) / filteredPrevYearSales) * 100
     : 0;
@@ -13029,9 +14641,12 @@ function SalesStatus({
   const filteredPrevYearTimeGoneGap = filteredPrevYearRate - timeGone.timeGoneRate;
   const filteredPrevMonthTimeGoneGap = filteredPrevMonthRate - timeGone.timeGoneRate;
   const filteredEstRate = filteredEst ? (filteredCurrentSales / filteredEst) * 100 : 0;
-  const filteredProfitRate = filteredCurrentSales
+  const filteredRawProfitRate = filteredCurrentSales
     ? (filteredProfitAmount / filteredCurrentSales) * 100
     : 0;
+  const filteredProfitRate = filteredCurrentSales < 0 && filteredProfitAmount < 0
+    ? -Math.abs(filteredRawProfitRate)
+    : filteredRawProfitRate;
 
   const buildManagerLastOrderRows = (managers: string[]) => {
     const selected = new Set(managers);
@@ -13125,31 +14740,36 @@ function SalesStatus({
     담당자: r.manager || "미지정",
     채널: r.channel,
     신규: r.isNewStore ? "Y" : "",
+    마지막발주일: r.lastOrderDate || "-",
     전년동월: r.prevYearSales,
-    "전년 Time gone": pct(r.prevYearTimeGoneGap),
+    "전년 Time gone": r.prevYearSales ? pct(r.prevYearTimeGoneGap) : "-",
     전년대비: pct(r.prevYearRate),
     전월: r.prevMonthSales,
-    "전월 Time gone": pct(r.prevMonthTimeGoneGap),
+    "전월 Time gone": r.prevMonthSales ? pct(r.prevMonthTimeGoneGap) : "-",
     전월대비: pct(r.prevMonthRate),
     "당일까지 매출": r.currentSales,
     "당월 전체 매출": r.fullMonthSales,
     "TIME GONE 대비": pct(r.timeGoneGap),
     EST: r.est,
     "EST 달성률": pct(r.estRate),
-    "브랜드별 진척률": r.brandProgress
-      .map((item) => `${item.brand} ${item.est ? pct(item.rate) : "-"}`)
+    브랜드: r.brandProgress
+      .map((item) => item.brand)
+      .join(" / "),
+    진척률: r.brandProgress
+      .map((item) => item.est ? pct(item.rate) : "-")
       .join(" / "),
     이익금액: r.profitAmount,
-    이익률: pct(r.profitRate),
+    이익률: r.currentSales ? pct(r.profitRate) : "-",
   }));
 
   const salesStatusColSpan = 1 + (view === "거래처별" ? 1 : 0) + (showChannelColumn ? 2 : 0) + (!compact && isStoreListView ? 1 : 0) + 11;
   return (
     <>
       <div className="rounded-2xl border border-gray-300/70 bg-white/80 p-4 shadow-sm backdrop-blur">
-        <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <h2 className="text-lg font-bold text-slate-900">매출현황</h2>
+        <div className="mb-3 flex flex-col gap-4 lg:flex-row lg:items-stretch lg:justify-between">
+          <div className="flex min-w-0 flex-1 flex-col justify-center">
+            <h2 className="text-[26px] font-black tracking-tight text-slate-900">매출현황</h2>
+            <p className="mt-1 text-xs font-medium text-slate-500">거래처별 매출 현황을 확인할 수 있습니다.</p>
             {priorYearStoreHistory === null && !priorYearHistoryError && (
               <div className="mt-1 text-[11px] font-medium text-slate-500">금년 과거 매출 이력 확인 중...</div>
             )}
@@ -13157,39 +14777,42 @@ function SalesStatus({
               <div className="mt-1 text-[11px] font-bold text-red-600">금년 과거 매출 이력을 불러오지 못해 신규 표시를 중지했습니다.</div>
             )}
           </div>
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            {compact && (
-              <select
-                value={view}
-                onChange={(e) => setView(e.target.value as SalesView)}
-                className="w-[150px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-              >
-                {SALES_VIEWS.map((v) => (
-                  <option key={v} value={v}>
-                    {v}
-                  </option>
-                ))}
-              </select>
-            )}
-            <label className="flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm">
-              <input
-                type="checkbox"
-                checked={hideEndedStores}
-                onChange={(e) => setHideEndedStores(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300"
-              />
-              거래종료 거래처 제외
-            </label>
-          </div>
+          {!compact && (
+            <SalesTargetHeaderKpi
+              stores={stores}
+              sales={sales}
+              targets={targets}
+              ests={ests}
+              month={month}
+              date={date}
+            />
+          )}
+          {compact && (
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm">
+                <input
+                  type="checkbox"
+                  checked={hideEndedStores}
+                  onChange={(e) => setHideEndedStores(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+                거래종료 거래처 제외
+              </label>
+              <label className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-[11px] font-bold text-slate-600 shadow-sm">
+                <input type="checkbox" checked={showPastOnlyEndedStores} onChange={(event) => setShowPastOnlyEndedStores(event.target.checked)} className="h-4 w-4 accent-blue-600" />
+                과거만 있는 거래종료 포함
+              </label>
+            </div>
+          )}
         </div>
 
         {!compact && (
-          <>
-            <div className="mb-3 flex flex-wrap items-center gap-3">
+          <div className="mb-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+            <div className="flex flex-wrap items-center gap-2">
               <select
                 value={view}
                 onChange={(e) => setView(e.target.value as SalesView)}
-                className="w-[220px] rounded-lg border border-slate-300 bg-white/80 px-3 py-1.5 text-xs font-semibold outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                className="h-9 w-[160px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
               >
                 {SALES_VIEWS.map((v) => (
                   <option key={v} value={v}>
@@ -13197,6 +14820,7 @@ function SalesStatus({
                   </option>
                 ))}
               </select>
+
               <input
                 value={searchDraft}
                 onChange={(e) => {
@@ -13208,31 +14832,28 @@ function SalesStatus({
                   if (e.key === "Enter") setSearch(searchDraft.trim());
                 }}
                 placeholder="거래처 검색"
-                className="w-[220px] rounded-lg border border-slate-300 bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                className="h-9 w-[240px] rounded-lg border border-slate-300 bg-white px-3 text-xs outline-none shadow-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
               />
+
               {view === "거래처별" && (
                 <select
                   value={orderDateFilter}
                   onChange={(e) =>
                     setOrderDateFilter(
-                      e.target.value as "all" | "check7" | "no30",
+                      e.target.value as "all" | "check7" | "check14",
                     )
                   }
-                  className="w-[190px] rounded-lg border border-slate-300 bg-white/80 px-3 py-1.5 text-xs font-semibold outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                  className="h-9 w-[180px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
                 >
                   <option value="all">마지막 발주일 전체</option>
-                  <option value="check7">확인필요 7일 이상</option>
-                  <option value="no30">미발주 30일 이상</option>
+                  <option value="check7">7일 경과 거래처</option>
+                  <option value="check14">14일 경과 거래처</option>
                 </select>
               )}
-              <span className="text-xs font-medium text-slate-500">
-                표시 기준: {view}
-              </span>
+
               {view === "담당자별" && (
-                <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
-                  <span className="mr-1 text-[12px] font-bold text-slate-600">
-                    담당자 선택
-                  </span>
+                <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
+                  <span className="mr-1 text-[12px] font-bold text-slate-600">담당자 선택</span>
                   {managerFilterOptions.map((manager) => (
                     <label
                       key={manager}
@@ -13258,7 +14879,21 @@ function SalesStatus({
                   )}
                 </div>
               )}
+
               <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                <label className="flex h-9 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 shadow-sm">
+                  <input
+                    type="checkbox"
+                    checked={hideEndedStores}
+                    onChange={(e) => setHideEndedStores(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                  거래종료 거래처 제외
+                </label>
+                <label className="flex h-9 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 shadow-sm">
+                  <input type="checkbox" checked={showPastOnlyEndedStores} onChange={(event) => setShowPastOnlyEndedStores(event.target.checked)} className="h-4 w-4 rounded border-slate-300 accent-blue-600" />
+                  과거만 있는 거래종료 포함
+                </label>
                 {view === "담당자별" && (
                   <button
                     type="button"
@@ -13269,18 +14904,11 @@ function SalesStatus({
                           : managerFilterOptions,
                       )
                     }
-                    className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
+                    className="h-9 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
                   >
                     선택 담당자 마지막 발주일 다운로드
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setInactiveOpen(true)}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
-                >
-                  3개월 미주문 보기
-                </button>
                 <button
                   onClick={() =>
                     exportExcel(
@@ -13288,14 +14916,17 @@ function SalesStatus({
                       `매출현황_${month}_${search || "전체"}_${view}`,
                     )
                   }
-                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
+                  className="h-9 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
                 >
                   매출현황 엑셀 다운로드
                 </button>
               </div>
             </div>
+          </div>
+        )}
 
-            <div className="mb-3 grid grid-cols-2 gap-3 lg:grid-cols-5">
+        {!compact && (
+          <div className="mb-3 grid grid-cols-2 gap-3 lg:grid-cols-5">
               <FilterAmountCard
                 title="전년동월 매출"
                 value={filteredPrevYearSales}
@@ -13325,8 +14956,7 @@ function SalesStatus({
                 value={filteredProfitAmount}
                 tone="orange"
               />
-            </div>
-          </>
+          </div>
         )}
 
         <div className="sales-status-scroll">
@@ -13400,7 +15030,7 @@ function SalesStatus({
                     sortConfig={sortConfig}
                     onSort={requestSort}
                   >
-                    마지막발주일
+                    <span className="inline-block text-center leading-tight">마지막<br />발주일</span>
                   </ThCompactSortable>
                 )}
                 <ThCompact colSpan={2} tone="mint" className="period-group-start">전년동월</ThCompact>
@@ -13442,7 +15072,7 @@ function SalesStatus({
                   return (
                     <Fragment key={r.key}>
                       <tr>
-                        <TdCompact bold>{r.label}</TdCompact>
+                        <TdCompact bold>{view === "거래처별" ? <StoreNameHistoryLink name={r.label} store={stores.find((store) => norm(store.code) === norm(r.key)) || stores.find((store) => norm(store.name) === norm(r.label))} /> : r.label}</TdCompact>
                         {view === "거래처별" && <TdCompact bold>{r.manager || "미지정"}</TdCompact>}
                         {showChannelColumn && <TdCompact bold>{r.channel}</TdCompact>}
                         {showChannelColumn && <TdCompact bold>{r.isNewStore ? "Y" : ""}</TdCompact>}
@@ -13465,14 +15095,14 @@ function SalesStatus({
                           onClick={() => openDrill(r, "prevYear")}
                         />
                         <TdCompact right amount>
-                          {pct(r.prevYearTimeGoneGap)}
+                          {r.prevYearSales ? pct(r.prevYearTimeGoneGap) : "-"}
                         </TdCompact>
                         <ClickableAmountCell
                           value={r.prevMonthSales}
                           onClick={() => openDrill(r, "prevMonth")}
                         />
                         <TdCompact right amount>
-                          {pct(r.prevMonthTimeGoneGap)}
+                          {r.prevMonthSales ? pct(r.prevMonthTimeGoneGap) : "-"}
                         </TdCompact>
                         <ClickableAmountCell
                           value={r.currentSales}
@@ -13519,7 +15149,9 @@ function SalesStatus({
                           {won(r.profitAmount)}
                         </TdCompact>
                         <TdCompact right amount color={profitAlertClass("salesStatus", r.profitRate, r.channel)}>
-                          {profitAlertPrefix("salesStatus", r.profitRate, r.channel)}{pct(r.profitRate)}
+                          {r.currentSales
+                            ? `${profitAlertPrefix("salesStatus", r.profitRate, r.channel)}${pct(r.profitRate)}`
+                            : "-"}
                         </TdCompact>
                       </tr>
                       {false &&
@@ -13632,14 +15264,6 @@ function SalesStatus({
           rows={drill.rows}
           allSales={sales}
           onClose={() => setDrill(null)}
-        />
-      )}
-      {inactiveOpen && (
-        <InactiveOrdersModal
-          stores={stores}
-          sales={sales}
-          month={month}
-          onClose={() => setInactiveOpen(false)}
         />
       )}
     </>
@@ -14978,7 +16602,7 @@ function PendingNewStoreEstManagement({
       channel: row.storeType,
       manager: row.manager,
       storeType: row.storeType,
-      brand: "당월 신규 거래처",
+      brand: "",
       status: "거래중",
     };
     setStores([...stores, store]);
@@ -15052,6 +16676,8 @@ function MonthStartManagement({
   setTimeConfigs,
   codeMappings,
   setCodeMappings,
+  totalStoreMasterCodes,
+  setTotalStoreMasterCodes,
   itemMasters,
   setItemMasters,
   managerConfigs,
@@ -15077,7 +16703,9 @@ function MonthStartManagement({
   timeConfigs: TimeConfig[];
   setTimeConfigs: (v: TimeConfig[]) => void;
   codeMappings: StoreCodeMapping[];
-  setCodeMappings: (v: StoreCodeMapping[]) => void;
+  setCodeMappings: React.Dispatch<React.SetStateAction<StoreCodeMapping[]>>;
+  totalStoreMasterCodes: string[];
+  setTotalStoreMasterCodes: React.Dispatch<React.SetStateAction<string[]>>;
   itemMasters: ItemMasterRecord[];
   setItemMasters: React.Dispatch<React.SetStateAction<ItemMasterRecord[]>>;
   managerConfigs: ManagerConfig[];
@@ -15091,23 +16719,97 @@ function MonthStartManagement({
 }) {
   const [tab, setTab] = useState<MonthStartTab>("거래처 리스트");
 
+  // 읽기 전용: 공유 저장소에서 불러온 저장 완료 EST만 엑셀로 내보냅니다.
+  const downloadAllEsts = () => {
+    const monthEsts = ests.filter((row) => row.month === month);
+    const monthPending = pendingNewStoreEsts.filter((row) => row.month === month);
+    if (!monthEsts.length && !monthPending.length) {
+      alert(`${month}에 저장된 EST가 없습니다.`);
+      return;
+    }
+
+    const masterByCode = new Map(stores.map((store) => [norm(store.code), store]));
+    const details = monthEsts.map((est) => {
+      const store = masterByCode.get(norm(est.storeCode));
+      return {
+        "기준월": month,
+        "담당자": normalizeManagerCode(store?.manager) || "미지정",
+        "매장구분": estStoreClassification(store) || "미지정",
+        "거래처코드": norm(est.storeCode),
+        "거래처명": norm(store?.name) || norm(est.storeName),
+        "브랜드": norm(store?.brand),
+        "거래상태": norm(store?.status) || "미등록",
+        "EST 금액": Number(est.amount || 0),
+      };
+    }).sort((a, b) => a["담당자"].localeCompare(b["담당자"], "ko-KR") || a["거래처명"].localeCompare(b["거래처명"], "ko-KR"));
+
+    const pendingDetails = monthPending.map((row) => ({
+      "기준월": month,
+      "담당자": normalizeManagerCode(row.manager) || "미지정",
+      "매장구분": norm(row.storeType) || "미지정",
+      "거래처명": norm(row.storeName),
+      "EST 금액": Number(row.amount || 0),
+      "등록일시": norm(row.createdAt),
+    })).sort((a, b) => a["담당자"].localeCompare(b["담당자"], "ko-KR") || a["거래처명"].localeCompare(b["거래처명"], "ko-KR"));
+
+    const grouped = new Map<string, { manager: string; storeType: string; count: number; amount: number }>();
+    const addSummary = (manager: string, storeType: string, amount: number) => {
+      const key = `${manager}::${storeType}`;
+      const current = grouped.get(key) || { manager, storeType, count: 0, amount: 0 };
+      current.count += 1;
+      current.amount += amount;
+      grouped.set(key, current);
+    };
+    details.forEach((row) => addSummary(row["담당자"], row["매장구분"], row["EST 금액"]));
+    pendingDetails.forEach((row) => addSummary(row["담당자"], row["매장구분"], row["EST 금액"]));
+    const summary = [...grouped.values()]
+      .sort((a, b) => a.manager.localeCompare(b.manager, "ko-KR") || a.storeType.localeCompare(b.storeType, "ko-KR"))
+      .map((row) => ({ "기준월": month, "담당자": row.manager, "매장구분": row.storeType, "건수": row.count, "EST 합계": row.amount }));
+    summary.push({
+      "기준월": month,
+      "담당자": "전체 합계",
+      "매장구분": "매장+비매장+미분류",
+      "건수": details.length + pendingDetails.length,
+      "EST 합계": details.reduce((sum, row) => sum + row["EST 금액"], 0) + pendingDetails.reduce((sum, row) => sum + row["EST 금액"], 0),
+    });
+
+    const workbook = XLSX.utils.book_new();
+    const append = (rows: Record<string, string | number>[], name: string, headers: string[]) => {
+      const sheet = XLSX.utils.json_to_sheet(rows, { header: headers });
+      sheet["!cols"] = headers.map((header) => ({ wch: header.includes("거래처명") ? 34 : header.includes("브랜드") ? 26 : header.includes("일시") ? 24 : 17 }));
+      XLSX.utils.book_append_sheet(workbook, sheet, name);
+    };
+    append(summary, "담당자별 합계", ["기준월", "담당자", "매장구분", "건수", "EST 합계"]);
+    append(details, "거래처별 EST", ["기준월", "담당자", "매장구분", "거래처코드", "거래처명", "브랜드", "거래상태", "EST 금액"]);
+    append(pendingDetails, "신규 미확정 EST", ["기준월", "담당자", "매장구분", "거래처명", "EST 금액", "등록일시"]);
+    XLSX.writeFile(workbook, `SalesReport_EST_전체_${month}.xlsx`);
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col space-y-3 overflow-hidden pb-12">
-      <div className="shrink-0 border-b border-slate-300 bg-white px-2">
-        <div className="flex min-w-max gap-1 overflow-x-auto">
+      <div className="shrink-0 bg-white px-1 pb-1">
+        <div className="flex min-w-max items-center gap-2 overflow-x-auto rounded-xl border border-slate-200 bg-slate-50 p-1.5">
           {MONTH_TABS.map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
-              className={`border-b-2 px-4 py-2.5 text-sm font-bold transition ${
+              className={`rounded-lg px-4 py-2 text-sm font-bold transition ${
                 tab === t
-                  ? "border-blue-600 text-blue-700"
-                  : "border-transparent text-slate-600 hover:border-slate-300 hover:text-slate-900"
+                  ? "bg-blue-600 text-white shadow-sm"
+                  : "bg-white text-slate-600 hover:bg-blue-50 hover:text-blue-700"
               }`}
             >
               {t}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={downloadAllEsts}
+            className="ml-auto shrink-0 rounded-lg border border-emerald-300 bg-emerald-50 px-4 py-2 text-sm font-extrabold text-emerald-800 hover:bg-emerald-100"
+            title="현재 기준월에 저장된 모든 담당자의 EST를 엑셀로 다운로드합니다. 저장 전 수정값은 포함되지 않습니다."
+          >
+            EST 일괄 다운로드 ↓
+          </button>
         </div>
       </div>
 
@@ -15134,6 +16836,9 @@ function MonthStartManagement({
             sales={sales}
             month={month}
             codeMappings={codeMappings}
+            setCodeMappings={setCodeMappings}
+            totalStoreMasterCodes={totalStoreMasterCodes}
+            setTotalStoreMasterCodes={setTotalStoreMasterCodes}
             managerConfigs={managerConfigs}
             setManagerConfigs={setManagerConfigs}
           />
@@ -15148,6 +16853,9 @@ function MonthStartManagement({
             sales={sales}
             month={month}
             codeMappings={codeMappings}
+            setCodeMappings={setCodeMappings}
+            totalStoreMasterCodes={totalStoreMasterCodes}
+            setTotalStoreMasterCodes={setTotalStoreMasterCodes}
             managerConfigs={managerConfigs}
             setManagerConfigs={setManagerConfigs}
             itemMasters={itemMasters}
@@ -15157,6 +16865,16 @@ function MonthStartManagement({
       )}
       {tab === "업로드 관리" && (
         <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
+          <div className="mb-3 grid gap-2 md:grid-cols-3">
+            {[
+              { label: "당월 데이터", rows: sales.filter((row) => row.period === "current" && row.saleDate.slice(0, 7) === month) },
+              { label: "전월 데이터", rows: sales.filter((row) => row.period === "prevMonth" && row.refMonth === month) },
+              { label: "전년동월 데이터", rows: sales.filter((row) => row.period === "prevYear" && row.refMonth === month) },
+            ].map((card) => {
+              const dates = card.rows.map((row) => row.saleDate).filter(Boolean).sort();
+              return <div key={card.label} className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm"><div className="text-xs font-black text-slate-800">{card.label}</div><div className="mt-2 text-xl font-black text-blue-600">{card.rows.length.toLocaleString("ko-KR")}건</div><div className="mt-1 text-[10px] font-semibold text-slate-500">{dates.length ? `${dates[0]} ~ ${dates[dates.length - 1]}` : "업로드 데이터 없음"}</div></div>;
+            })}
+          </div>
           <div className="mb-3 flex items-center justify-between gap-4 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3">
             <div>
               <div className="text-sm font-extrabold text-slate-900">오늘 매출 업데이트 완료</div>
@@ -15193,11 +16911,247 @@ function MonthStartManagement({
           />
         </div>
       )}
+      {tab === "영업일 설정" && (
+        <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
+          <BusinessDaySettings month={month} timeConfigs={timeConfigs} setTimeConfigs={setTimeConfigs} />
+        </div>
+      )}
+
       {tab === "이익금액 검증표" && (
         <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
           <ProfitValidationPanel sales={sales} month={month} date={date} />
         </div>
       )}
+      {tab === "매출 정합성 검사" && (
+        <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
+          <SalesReconciliationPanel sales={sales} stores={stores} month={month} date={date} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+// 읽기 전용: 대시보드 상단(전체 행)과 매출 비교 요약(매장/비매장 행)의 집계 차이를 조사합니다.
+// 월초관리 자체가 관리자 로그인 시에만 렌더링되므로 일반 사용자 화면에는 표시되지 않습니다.
+function SalesReconciliationPanel({ sales, stores, month, date }: { sales: SalesRecord[]; stores: Store[]; month: string; date: string }) {
+  const [filter, setFilter] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [lookup, setLookup] = useState<{ month: string; rows: SalesRecord[]; state: "loading" | "done" | "error"; error?: string }>({ month, rows: [], state: "loading" });
+  const hasSelectedMonthSales = sales.some((row) => row.period === "current" && inRange(row.saleDate, monthStart(month), monthEnd(month)));
+  useEffect(() => {
+    if (hasSelectedMonthSales) return;
+    let cancelled = false;
+    setLookup({ month, rows: [], state: "loading" });
+    // 기존 매출 조회 API를 GET으로만 호출하며, 저장/업로드/삭제 요청은 전혀 하지 않습니다.
+    loadV3SalesPeriod(month, "current")
+      .then((result) => {
+        if (!cancelled) setLookup({ month, rows: result.records, state: "done" });
+      })
+      .catch((error) => {
+        if (!cancelled) setLookup({ month, rows: [], state: "error", error: error instanceof Error ? error.message : String(error) });
+      });
+    return () => { cancelled = true; };
+  }, [month, hasSelectedMonthSales, retry]);
+  const selectedSales = hasSelectedMonthSales ? sales : lookup.month === month && lookup.state === "done" ? lookup.rows : [];
+  const hasLoadedRows = selectedSales.some((row) => row.period === "current" && inRange(row.saleDate, monthStart(month), monthEnd(month)));
+  const start = monthStart(month);
+  const end = monthEnd(month);
+  const classify = (row: SalesRecord): "매장" | "비매장" | "미분류" => {
+    const storeType = norm(row.storeType).trim();
+    const channel = norm(row.channel).trim();
+    if (storeType === "매장" || storeType === "비매장") return storeType;
+    if (channel === "매장" || channel === "비매장") return channel;
+    return "미분류";
+  };
+  const currentRows = selectedSales.filter((row) => row.period === "current" && inRange(row.saleDate, start, date));
+  const fullRows = selectedSales.filter((row) => row.period === "current" && inRange(row.saleDate, start, end));
+  const missingCurrent = currentRows.filter((row) => classify(row) === "미분류");
+  const missingFull = fullRows.filter((row) => classify(row) === "미분류");
+  const totalCurrent = sum(currentRows, "salesAmount");
+  const totalFull = sum(fullRows, "salesAmount");
+  const classifiedCurrent = totalCurrent - sum(missingCurrent, "salesAmount");
+  const classifiedFull = totalFull - sum(missingFull, "salesAmount");
+  const registeredStores = storeMap(stores);
+  const groups = new Map<string, { code: string; name: string; manager: string; registeredManager: string; registeredStoreType: string; storeType: string; channel: string; current: number; full: number; count: number }>();
+  for (const row of missingFull) {
+    const key = row.storeCode || `name:${row.storeName}`;
+    const registered = registeredStores.get(row.storeCode);
+    const prev = groups.get(key) || { code: row.storeCode || "-", name: row.storeName || "미지정", manager: row.manager || "미지정", registeredManager: registered?.manager || "미등록", registeredStoreType: registered?.storeType || "미등록", storeType: row.storeType || "(빈 값)", channel: row.channel || "(빈 값)", current: 0, full: 0, count: 0 };
+    prev.full += Number(row.salesAmount || 0);
+    if (inRange(row.saleDate, start, date)) prev.current += Number(row.salesAmount || 0);
+    prev.count += 1;
+    groups.set(key, prev);
+  }
+  const details = Array.from(groups.values()).sort((a, b) => Math.abs(b.full) - Math.abs(a.full));
+  const query = norm(filter).toLowerCase();
+  const visible = query ? details.filter((row) => [row.code, row.name, row.manager, row.registeredManager, row.registeredStoreType, row.storeType, row.channel].some((value) => value.toLowerCase().includes(query))) : details;
+  const metrics = [
+    { label: "당일까지 전체 매출", value: totalCurrent },
+    { label: "당일까지 비교 요약", value: classifiedCurrent },
+    { label: "당일까지 차이", value: totalCurrent - classifiedCurrent },
+    { label: "당월 전체 매출", value: totalFull },
+    { label: "당월 비교 요약", value: classifiedFull },
+    { label: "당월 차이", value: totalFull - classifiedFull },
+  ];
+  return (
+    <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div className="mb-2 text-base font-black text-slate-900">매출 정합성 검사 · {month}</div>
+      <p className="mb-4 text-xs text-slate-500">관리자 조회 전용 · 대시보드와 동일하게 매출 원본의 매장/비매장 구분으로 차이를 계산합니다. 거래처 등록값은 비교 참고용이며 매출 데이터나 집계 기준을 자동 수정하지 않습니다.</p>
+      {!hasLoadedRows && (
+        <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <div className="font-extrabold">{lookup.month !== month || lookup.state === "loading" ? "선택한 월의 매출 데이터를 조회하고 있습니다." : lookup.state === "error" ? "매출 API 조회 실패" : "선택한 월의 매출 데이터를 확인할 수 없습니다."}</div>
+          <div className="mt-1 text-xs">{lookup.state === "error" && lookup.month === month ? `오류: ${lookup.error || "알 수 없는 오류"}` : "데이터가 없는 상태의 0원은 정상 집계 결과가 아닙니다. 먼저 대시보드에서도 해당 월 매출이 표시되는지 확인해 주세요."}</div>
+          <button type="button" onClick={() => setRetry((value) => value + 1)} className="mt-2 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-bold">매출 다시 조회</button>
+        </div>
+      )}
+      <div className="mb-4 grid grid-cols-2 gap-2 lg:grid-cols-3">
+        {metrics.map((metric) => (
+          <div key={metric.label} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="text-xs font-bold text-slate-500">{metric.label}</div>
+            <div className={`mt-1 text-lg font-black ${metric.label.includes("차이") && metric.value !== 0 ? "text-amber-700" : "text-slate-900"}`}>{hasLoadedRows ? `${won(metric.value)}원` : "조회 대기"}</div>
+          </div>
+        ))}
+      </div>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="text-sm font-extrabold text-slate-800">미분류 거래처 {details.length.toLocaleString("ko-KR")}곳 · {missingFull.length.toLocaleString("ko-KR")}행</div>
+        <input aria-label="미분류 거래처 검색" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="거래처명 · 코드 · 담당자 검색" className="w-64 max-w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
+      </div>
+      <div className="overflow-x-auto rounded-lg border border-slate-200">
+        <table className="w-full min-w-[1150px] text-xs">
+          <thead className="bg-slate-100 text-slate-700"><tr>{["거래처코드", "거래처명", "원본 담당자", "등록 담당자", "매장구분 원본", "등록 매장구분", "채널 원본", "당일까지 차이", "당월 차이", "행 수"].map((label) => <th key={label} className="border-b border-slate-200 px-3 py-2 text-center">{label}</th>)}</tr></thead>
+          <tbody>
+            {visible.map((row) => <tr key={row.code + row.name} className="border-b border-slate-100"><td className="px-3 py-2 text-center">{row.code}</td><td className="px-3 py-2">{row.name}</td><td className="px-3 py-2 text-center">{row.manager}</td><td className="px-3 py-2 text-center font-bold text-blue-700">{row.registeredManager}</td><td className="px-3 py-2 text-center">{row.storeType}</td><td className="px-3 py-2 text-center font-bold text-blue-700">{row.registeredStoreType}</td><td className="px-3 py-2 text-center">{row.channel}</td><td className="px-3 py-2 text-right font-bold">{won(row.current)}원</td><td className="px-3 py-2 text-right font-bold">{won(row.full)}원</td><td className="px-3 py-2 text-center">{row.count}</td></tr>)}
+            {!visible.length && <tr><td colSpan={10} className="px-3 py-8 text-center text-slate-500">{!hasLoadedRows ? "매출 데이터를 확인한 후 거래처 목록을 표시합니다." : filter ? "검색 결과가 없습니다." : "매장/비매장 미분류 행이 없습니다."}</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-3 text-xs text-slate-500">차이가 0원이어도 분류 누락 행이 상계되었을 수 있으므로 거래처 목록을 함께 확인하세요. 차이가 남는데 미분류 내역이 없다면 다른 집계 원인도 추가 확인해야 합니다.</p>
+    </section>
+  );
+}
+
+function BusinessDaySettings({ month, timeConfigs, setTimeConfigs }: {
+  month: string;
+  timeConfigs: TimeConfig[];
+  setTimeConfigs: (v: TimeConfig[]) => void;
+}) {
+  const config = timeConfigs.find((item) => item.month === month);
+  const [draftWeights, setDraftWeights] = useState<Record<string, 0 | 0.5>>(config?.dayWeights || {});
+  const [selectedDate, setSelectedDate] = useState(`${month}-01`);
+
+  useEffect(() => {
+    const next = timeConfigs.find((item) => item.month === month)?.dayWeights || {};
+    setDraftWeights(next);
+    setSelectedDate(`${month}-01`);
+  }, [month, timeConfigs]);
+
+  const { y, m } = parseYmd(`${month}-01`);
+  const lastDay = new Date(y, m, 0).getDate();
+  const firstDay = new Date(y, m - 1, 1).getDay();
+  const cells: Array<{ date?: string; day?: number; dow?: number }> = [];
+  for (let i = 0; i < firstDay; i += 1) cells.push({});
+  for (let day = 1; day <= lastDay; day += 1) {
+    const date = `${month}-${String(day).padStart(2, "0")}`;
+    cells.push({ date, day, dow: new Date(y, m - 1, day).getDay() });
+  }
+  while (cells.length % 7 !== 0) cells.push({});
+
+  const defaultWeight = (date: string) => {
+    const parsed = parseYmd(date);
+    const dow = new Date(parsed.y, parsed.m - 1, parsed.d).getDay();
+    return dow === 0 || dow === 6 ? 0.5 : 1;
+  };
+  const effectiveWeight = (date: string) => Object.prototype.hasOwnProperty.call(draftWeights, date) ? draftWeights[date] : defaultWeight(date);
+  const selectedIsOverride = Object.prototype.hasOwnProperty.call(draftWeights, selectedDate);
+  const selectedWeight = effectiveWeight(selectedDate);
+
+  const updateSelected = (value: 0 | 0.5 | "default") => {
+    setDraftWeights((previous) => {
+      const next = { ...previous };
+      if (value === "default") delete next[selectedDate];
+      else next[selectedDate] = value;
+      return next;
+    });
+  };
+
+  const save = () => {
+    const previous = timeConfigs.find((item) => item.month === month);
+    setTimeConfigs([
+      ...timeConfigs.filter((item) => item.month !== month),
+      { month, holidays: previous?.holidays || [], dayWeights: draftWeights },
+    ]);
+    alert(`${month} 영업일 설정을 저장했습니다.`);
+  };
+
+  const reset = () => {
+    if (!window.confirm(`${month}에 직접 설정한 0일/0.5일을 모두 초기화할까요?`)) return;
+    setDraftWeights({});
+  };
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-black text-slate-900">영업일 설정</h2>
+          <p className="mt-1 text-xs font-semibold text-slate-500">평일은 기본 1일, 토·일은 기본 0.5일입니다. 예외 날짜만 설정하면 됩니다.</p>
+        </div>
+        <div className="flex gap-2">
+          <button type="button" onClick={reset} className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-extrabold text-slate-700 hover:bg-slate-50">이번 달 초기화</button>
+          <button type="button" onClick={save} className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-blue-700">변경사항 저장</button>
+        </div>
+      </div>
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="overflow-hidden rounded-2xl border border-slate-200">
+          <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3">
+            <div className="text-base font-black text-slate-900">{y}년 {String(m).padStart(2, "0")}월</div>
+            <div className="flex items-center gap-3 text-[11px] font-bold text-slate-500">
+              <span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm bg-amber-200" />0.5일</span>
+              <span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm bg-rose-200" />0일</span>
+              <span>무색 = 기본값</span>
+            </div>
+          </div>
+          <div className="grid grid-cols-7 border-b border-slate-200 bg-white text-center text-xs font-black text-slate-600">
+            {['일','월','화','수','목','금','토'].map((label, index) => (
+              <div key={label} className={`border-r border-slate-200 py-2 last:border-r-0 ${index === 0 ? 'text-rose-600' : index === 6 ? 'text-blue-600' : ''}`}>{label}</div>
+            ))}
+          </div>
+          <div className="grid grid-cols-7">
+            {cells.map((cell, index) => {
+              if (!cell.date || !cell.day) return <div key={`blank-${index}`} className="h-24 border-b border-r border-slate-100 bg-slate-50/50" />;
+              const override = Object.prototype.hasOwnProperty.call(draftWeights, cell.date);
+              const weight = effectiveWeight(cell.date);
+              const selected = selectedDate === cell.date;
+              const background = override ? (weight === 0 ? 'bg-rose-100' : 'bg-amber-100') : 'bg-white';
+              return (
+                <button key={cell.date} type="button" onClick={() => setSelectedDate(cell.date!)} className={`relative h-24 border-b border-r border-slate-200 p-2 text-left transition hover:bg-blue-50 ${background} ${selected ? 'z-10 ring-2 ring-inset ring-blue-500' : ''}`}>
+                  <div className={`text-sm font-black ${cell.dow === 0 ? 'text-rose-600' : cell.dow === 6 ? 'text-blue-600' : 'text-slate-900'}`}>{cell.day}</div>
+                  <div className={`mt-3 text-center text-sm font-black ${override && weight === 0 ? 'text-rose-700' : override && weight === 0.5 ? 'text-amber-700' : 'text-slate-400'}`}>{weight}</div>
+                  {override && <div className="mt-1 text-center text-[10px] font-bold text-slate-500">직접 설정</div>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="space-y-3">
+          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+            <div className="text-xs font-bold text-slate-500">선택 날짜</div>
+            <div className="mt-1 text-lg font-black text-slate-900">{selectedDate}</div>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => updateSelected(0)} className={`rounded-xl border px-3 py-4 text-sm font-black ${selectedIsOverride && selectedWeight === 0 ? 'border-rose-400 bg-rose-100 text-rose-700' : 'border-slate-300 bg-white text-slate-700 hover:bg-rose-50'}`}>0일<br/><span className="text-[11px] font-semibold">휴무</span></button>
+              <button type="button" onClick={() => updateSelected(0.5)} className={`rounded-xl border px-3 py-4 text-sm font-black ${selectedIsOverride && selectedWeight === 0.5 ? 'border-amber-400 bg-amber-100 text-amber-800' : 'border-slate-300 bg-white text-slate-700 hover:bg-amber-50'}`}>0.5일<br/><span className="text-[11px] font-semibold">반일</span></button>
+            </div>
+            <button type="button" onClick={() => updateSelected("default")} className="mt-2 w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-extrabold text-slate-600 hover:bg-slate-100">설정 해제 · 기본값으로</button>
+          </div>
+          <div className="rounded-2xl border border-blue-200 bg-blue-50 p-4 text-xs font-semibold leading-6 text-slate-600">
+            <div className="mb-1 font-black text-blue-700">계산 기준</div>
+            <div>• 평일 기본값: 1일</div>
+            <div>• 토·일 기본값: 0.5일</div>
+            <div>• 직접 지정한 0일/0.5일이 항상 우선</div>
+            <div>• 저장하면 총일수·진행일수·잔여일수·TIME GONE에 반영</div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -15416,6 +17370,9 @@ function StoreListManagement({
   sales,
   month,
   codeMappings,
+  setCodeMappings,
+  totalStoreMasterCodes,
+  setTotalStoreMasterCodes,
   managerConfigs,
   setManagerConfigs,
   itemMasters,
@@ -15427,6 +17384,9 @@ function StoreListManagement({
   sales: SalesRecord[];
   month: string;
   codeMappings: StoreCodeMapping[];
+  setCodeMappings: React.Dispatch<React.SetStateAction<StoreCodeMapping[]>>;
+  totalStoreMasterCodes: string[];
+  setTotalStoreMasterCodes: React.Dispatch<React.SetStateAction<string[]>>;
   managerConfigs: ManagerConfig[];
   setManagerConfigs: React.Dispatch<React.SetStateAction<ManagerConfig[]>>;
   itemMasters?: ItemMasterRecord[];
@@ -15462,12 +17422,31 @@ function StoreListManagement({
   const [brandUploadPreview, setBrandUploadPreview] = useState<BrandUploadPreviewRow[]>([]);
   const brandUploadInputRef = useRef<HTMLInputElement>(null);
   const [showNewOnly, setShowNewOnly] = useState(false);
+  const [historyStoreCode, setHistoryStoreCode] = useState("");
+  const [historyCategory, setHistoryCategory] = useState<StoreHistoryEntry["category"]>("일시중단");
+  const [historyContent, setHistoryContent] = useState("");
+  const [listManagerFilter, setListManagerFilter] = useState("");
+  const [listChannelFilter, setListChannelFilter] = useState("");
+  const [listStatusFilter, setListStatusFilter] = useState("");
+  const [listComparisonFilter, setListComparisonFilter] = useState("");
+  const [listEditCode, setListEditCode] = useState("");
+  const [listEditDraft, setListEditDraft] = useState<Store | null>(null);
+  const [previousCodeDraft, setPreviousCodeDraft] = useState("");
+  const [previousNameDraft, setPreviousNameDraft] = useState("");
+  const [previousMemoDraft, setPreviousMemoDraft] = useState("");
+  const [storeCodeMigrationBusy, setStoreCodeMigrationBusy] = useState("");
+  const [manualStoreMigrationOpen, setManualStoreMigrationOpen] = useState(false);
+  const [manualMigrationOldCode, setManualMigrationOldCode] = useState("");
+  const [manualMigrationCurrentCode, setManualMigrationCurrentCode] = useState("");
+  const [referenceMode, setReferenceMode] = useState<"거래처 기준정보" | "EST 담당자 관리" | "품목 관리">("거래처 기준정보");
+  const [referenceSelectedCode, setReferenceSelectedCode] = useState("");
+  const [referenceDraft, setReferenceDraft] = useState<Store | null>(null);
   const [savedChannel1Options, setSavedChannel1Options] = useLocal<string[]>(
     "month-start-channel1-options-v1",
     ["매장", "비매장"],
   );
   const normalizedSearch = search.trim().toLowerCase();
-  const normalizeManager = (value: string) => value.trim().toUpperCase();
+  const normalizeManager = (value: string) => normalizeManagerCode(value);
 
   useEffect(() => {
     setListTab(section === "list" ? "기존거래처 리스트" : "기타 관리");
@@ -15476,10 +17455,31 @@ function StoreListManagement({
     setSelectedCodes(new Set());
     setShowNewOnly(false);
     setManagerSubTab("EST 담당자 관리");
+    setReferenceMode("거래처 기준정보");
+    setReferenceSelectedCode("");
+    setReferenceDraft(null);
+    setListComparisonFilter("");
+    setListEditCode("");
+    setListEditDraft(null);
+    setPreviousCodeDraft("");
+    setPreviousNameDraft("");
+    setPreviousMemoDraft("");
+    setManualStoreMigrationOpen(false);
+    setManualMigrationOldCode("");
+    setManualMigrationCurrentCode("");
     setBrandDrafts({});
     setBrandUploadFileName("");
     setBrandUploadPreview([]);
   }, [section]);
+
+  useEffect(() => {
+    const hasLegacyStatus = stores.some((store) => String(store.status) === "거래중단" || String(store.status) === "거래중지");
+    if (!hasLegacyStatus) return;
+    setStores(stores.map((store) => ({
+      ...store,
+      status: (String(store.status) === "거래중단" || String(store.status) === "거래중지") ? "기타" : normalizeStatus(store.status),
+    })));
+  }, [stores, setStores]);
 
   useEffect(() => {
     const hasLegacyChannel = stores.some(
@@ -15556,6 +17556,22 @@ function StoreListManagement({
     [sales, stores, month],
   );
 
+  // 이전 거래처코드가 현재 코드로 매핑되어 있으면, 그 코드는 더 이상 현재 거래처 마스터가 아닙니다.
+  // 매출 이관 완료 여부와 관계없이 oldCode -> currentCode가 다른 모든 매핑을 구 코드로 취급합니다.
+  const retiredStoreCodes = useMemo(
+    () => new Set(
+      codeMappings
+        .filter((mapping) => {
+          const oldCode = norm(mapping.oldCode);
+          const currentCode = norm(mapping.currentCode);
+          return Boolean(oldCode && currentCode && oldCode !== currentCode);
+        })
+        .map((mapping) => norm(mapping.oldCode))
+        .filter(Boolean),
+    ),
+    [codeMappings],
+  );
+
   const existingRows = useMemo(() => {
     const currentByCode = new Map(currentRows.map((row) => [norm(row.code), row]));
     const currentByName = new Map(
@@ -15606,6 +17622,15 @@ function StoreListManagement({
         }
       }
 
+      const saved = stores.find((store) =>
+        norm(store.code) === norm(canonical.code) ||
+        normalizeStoreNameKey(store.name) === normalizeStoreNameKey(canonical.name),
+      );
+      if (saved?.comparisonResultOverride === "기타") {
+        statusLabel = "기타";
+        note = saved.comparisonNote?.trim() || saved.memo?.trim() || "사용자가 기타로 분류한 거래처입니다.";
+      }
+
       result.set(key, {
         ...canonical,
         currentAmount: current?.amount || 0,
@@ -15615,10 +17640,39 @@ function StoreListManagement({
       });
     });
 
+    // 당월/전월에 매출이 모두 없어도 거래처 마스터에 존재하면 기존거래처 리스트에 유지합니다.
+    // 예: 7월 매출 O, 8월/9월 매출 X인 거래처도 "당월·전월 미거래" 상태로 확인할 수 있습니다.
+    const existingCodes = new Set(Array.from(result.values()).map((row) => norm(row.code)).filter(Boolean));
+    const existingNames = new Set(Array.from(result.values()).map((row) => normalizeStoreNameKey(row.name)).filter(Boolean));
+    stores.forEach((store) => {
+      const codeKey = norm(store.code);
+      if (codeKey && retiredStoreCodes.has(codeKey)) return;
+      const nameKey = normalizeStoreNameKey(store.name);
+      if ((codeKey && existingCodes.has(codeKey)) || (nameKey && existingNames.has(nameKey))) return;
+
+      result.set(store.code || store.name, {
+        code: store.code || "-",
+        name: store.name || store.code || "미지정",
+        channel: store.channel || "미지정",
+        manager: store.manager || "",
+        storeType: store.storeType || "비매장",
+        brand: displayBrand(store.brand),
+        amount: 0,
+        currentAmount: 0,
+        prevAmount: 0,
+        statusLabel: store.comparisonResultOverride === "기타" ? "기타" : "당월·전월 미거래",
+        note: store.comparisonResultOverride === "기타"
+          ? (store.comparisonNote?.trim() || store.memo?.trim() || "사용자가 기타로 분류한 거래처입니다.")
+          : "거래처 마스터에는 존재하지만 당월과 전월 매출이 모두 없습니다.",
+      });
+      if (codeKey) existingCodes.add(codeKey);
+      if (nameKey) existingNames.add(nameKey);
+    });
+
     return Array.from(result.values()).sort((a, b) =>
       a.name.localeCompare(b.name, "ko-KR", { numeric: true }),
     );
-  }, [currentRows, prevMonthRows]);
+  }, [currentRows, prevMonthRows, stores, retiredStoreCodes]);
 
   const prevYearCompareRows = useMemo(() => {
     const existingByCode = new Map(existingRows.map((row) => [norm(row.code), row]));
@@ -15675,6 +17729,7 @@ function StoreListManagement({
   const totalRows = useMemo(() => {
     const map = new Map<string, Store>();
     existingRows.forEach((row) => {
+      if (retiredStoreCodes.has(norm(row.code))) return;
       const saved = stores.find((store) => store.code === row.code);
       map.set(row.code, {
         code: row.code,
@@ -15682,13 +17737,18 @@ function StoreListManagement({
         channel: saved?.channel || row.channel || "미지정",
         manager: saved?.manager || row.manager || "",
         storeType: saved?.storeType || row.storeType || "비매장",
-        brand: displayBrand(saved?.brand || row.brand),
-        status: "거래중",
+        brand: saved?.brand && !["미지정", "당월 신규 거래처"].includes(displayBrand(saved.brand)) ? saved.brand : row.name,
+        status: normalizeStatus(saved?.status || "거래중"),
+        history: saved?.history || [],
+        memo: saved?.memo || "",
+        comparisonResultOverride: saved?.comparisonResultOverride,
+        comparisonNote: saved?.comparisonNote || "",
       });
     });
 
     prevYearCompareRows.forEach((row) => {
       const targetCode = row.matchedCode || row.code;
+      if (retiredStoreCodes.has(norm(targetCode))) return;
       const targetName = row.matchedName || row.name;
       if (map.has(targetCode)) return;
       const saved = stores.find((store) => store.code === targetCode);
@@ -15698,21 +17758,47 @@ function StoreListManagement({
         channel: saved?.channel || row.channel || "미지정",
         manager: saved?.manager || row.manager || "",
         storeType: saved?.storeType || row.storeType || "비매장",
-        brand: displayBrand(saved?.brand || row.brand),
-        status: "거래종료",
+        brand: saved?.brand && !["미지정", "당월 신규 거래처"].includes(displayBrand(saved.brand)) ? saved.brand : targetName,
+        status: normalizeStatus(saved?.status || "거래종료"),
+        history: saved?.history || [],
+        memo: saved?.memo || "",
+        comparisonResultOverride: saved?.comparisonResultOverride,
+        comparisonNote: saved?.comparisonNote || "",
       });
     });
 
     return Array.from(map.values()).sort((a, b) =>
       a.name.localeCompare(b.name, "ko-KR", { numeric: true }),
     );
-  }, [existingRows, prevYearCompareRows, stores]);
+  }, [existingRows, prevYearCompareRows, stores, retiredStoreCodes]);
 
-  const visibleExistingRows = existingRows.filter((row) =>
-    `${row.code} ${row.name} ${row.statusLabel} ${row.note}`
-      .toLowerCase()
-      .includes(normalizedSearch),
+  // 매출현황이 월초관리의 "총 거래처 리스트"와 정확히 같은 거래처 기준을 쓰도록
+  // 총 거래처 리스트의 사업자번호 스냅샷을 공유 저장소에 동기화합니다.
+  useEffect(() => {
+    if (section !== "list") return;
+    const nextCodes = totalRows
+      .map((row) => norm(row.code))
+      .filter((code) => Boolean(code) && !retiredStoreCodes.has(code))
+      .sort();
+    const currentCodes = (totalStoreMasterCodes || []).map((code) => norm(code)).filter(Boolean).sort();
+    if (nextCodes.length === currentCodes.length && nextCodes.every((code, index) => code === currentCodes[index])) return;
+    setTotalStoreMasterCodes(nextCodes);
+  }, [section, totalRows, totalStoreMasterCodes, setTotalStoreMasterCodes, retiredStoreCodes]);
+
+  const comparisonResultOptions = useMemo(
+    () => Array.from(new Set(existingRows.map((row) => row.statusLabel))).sort((a, b) => a.localeCompare(b, "ko-KR")),
+    [existingRows],
   );
+  const visibleExistingRows = existingRows.filter((row) => {
+    const searchMatched = `${row.code} ${row.name} ${row.statusLabel} ${row.note}`
+      .toLowerCase()
+      .includes(normalizedSearch);
+    const comparisonMatched = !listComparisonFilter || row.statusLabel === listComparisonFilter;
+    const store = stores.find((item) => norm(item.code) === norm(row.code)) || stores.find((item) => normalizeStoreNameKey(item.name) === normalizeStoreNameKey(row.name));
+    const managerMatched = !listManagerFilter || normalizeManager(store?.manager || row.manager) === listManagerFilter;
+    const channelMatched = !listChannelFilter || store?.storeType === listChannelFilter || store?.channel === listChannelFilter || row.storeType === listChannelFilter || row.channel === listChannelFilter;
+    return searchMatched && comparisonMatched && managerMatched && channelMatched;
+  });
   const visiblePrevYearRows = prevYearCompareRows.filter((row) =>
     `${row.code} ${row.name} ${row.statusLabel} ${row.note}`
       .toLowerCase()
@@ -15724,13 +17810,17 @@ function StoreListManagement({
       .map((row) => row.code),
   );
   const visibleTotalRows = totalRows.filter((row) => {
-    if (!normalizedSearch) return true;
     if (section !== "reference") {
-      return `${row.code} ${row.name} ${row.channel} ${row.manager} ${row.brand} ${row.status}`
+      const searchMatched = !normalizedSearch || `${row.code} ${row.name} ${row.channel} ${row.manager} ${row.brand} ${row.status}`
         .toLowerCase()
         .includes(normalizedSearch);
+      const managerMatched = !listManagerFilter || normalizeManager(row.manager) === listManagerFilter;
+      const channelMatched = !listChannelFilter || row.storeType === listChannelFilter || row.channel === listChannelFilter;
+      const statusMatched = !listStatusFilter || row.status === listStatusFilter;
+      return searchMatched && managerMatched && channelMatched && statusMatched;
     }
 
+    if (!normalizedSearch) return true;
     if (otherTab === "담당자 관리") {
       const manager = normalizeManager(row.manager);
       return normalizedSearch === "미지정"
@@ -15750,7 +17840,7 @@ function StoreListManagement({
       return row.channel.trim().toLowerCase() === normalizedSearch;
     }
     if (otherTab === "거래상태 관리") {
-      const statusAlias = normalizedSearch === "거래중지" ? "거래중단" : normalizedSearch;
+      const statusAlias = ["거래중지", "거래중단"].includes(normalizedSearch) ? "기타" : normalizedSearch;
       return row.status.trim().toLowerCase() === statusAlias;
     }
     return true;
@@ -15778,6 +17868,418 @@ function StoreListManagement({
   const brandOptions = Array.from(
     new Set(totalRows.map((row) => displayBrand(row.brand)).filter(Boolean)),
   ).sort((a, b) => a.localeCompare(b, "ko-KR", { numeric: true }));
+
+  const referenceRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return totalRows.filter((row) => {
+      const searchMatched = !q || `${row.code} ${row.name} ${row.manager} ${row.channel} ${row.storeType} ${row.brand} ${row.status}`.toLowerCase().includes(q);
+      const managerMatched = !listManagerFilter || normalizeManager(row.manager) === listManagerFilter;
+      const channelMatched = !listChannelFilter || row.storeType === listChannelFilter || row.channel === listChannelFilter;
+      const statusMatched = !listStatusFilter || row.status === listStatusFilter;
+      return searchMatched && managerMatched && channelMatched && statusMatched;
+    });
+  }, [totalRows, search, listManagerFilter, listChannelFilter, listStatusFilter]);
+
+  const selectedReferenceStore =
+    totalRows.find((row) => row.code === referenceSelectedCode) || referenceRows[0] || null;
+
+  useEffect(() => {
+    if (section !== "reference" || referenceMode !== "거래처 기준정보") return;
+    if (!referenceSelectedCode && referenceRows[0]) {
+      setReferenceSelectedCode(referenceRows[0].code);
+      return;
+    }
+    if (referenceSelectedCode && !referenceRows.some((row) => row.code === referenceSelectedCode) && referenceRows[0]) {
+      setReferenceSelectedCode(referenceRows[0].code);
+    }
+  }, [section, referenceMode, referenceSelectedCode, referenceRows]);
+
+  useEffect(() => {
+    if (section !== "reference" || referenceMode !== "거래처 기준정보") return;
+    if (!selectedReferenceStore) {
+      setReferenceDraft(null);
+      return;
+    }
+    setReferenceDraft({
+      ...selectedReferenceStore,
+      brand: selectedReferenceStore.brand && !["미지정", "당월 신규 거래처"].includes(displayBrand(selectedReferenceStore.brand))
+        ? selectedReferenceStore.brand
+        : selectedReferenceStore.name,
+      history: selectedReferenceStore.history || [],
+    });
+  }, [section, referenceMode, selectedReferenceStore?.code]);
+
+  const [nameHistoryOpen, setNameHistoryOpen] = useState(false);
+
+  function openListStoreEditor(row: typeof existingRows[number]) {
+    const saved = stores.find((store) => norm(store.code) === norm(row.code))
+      || stores.find((store) => normalizeStoreNameKey(store.name) === normalizeStoreNameKey(row.name));
+    const draft: Store = saved ? { ...saved, history: saved.history || [] } : {
+      code: row.code,
+      name: row.name,
+      channel: row.storeType === "매장" ? "매장" : "비매장",
+      manager: normalizeManager(row.manager),
+      storeType: row.storeType || "비매장",
+      brand: row.name,
+      status: "거래중",
+      history: [],
+      memo: "",
+    };
+    setNameHistoryOpen(false);
+    setListEditCode(draft.code);
+    setListEditDraft(draft);
+    setPreviousCodeDraft("");
+    setPreviousNameDraft("");
+    setPreviousMemoDraft("");
+  }
+
+  function saveListEditDraft() {
+    if (!listEditDraft) return;
+    const original = stores.find((row) => norm(row.code) === norm(listEditDraft.code));
+    const nextName = norm(listEditDraft.name);
+    if (!nextName) return alert("거래처명을 입력해주세요.");
+    const previousName = norm(original?.name);
+    const changedName = Boolean(previousName && previousName !== nextName);
+    const nameHistory: StoreHistoryEntry[] = changedName ? [{
+      id: `store-name-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      category: "기타",
+      content: `거래처명 변경: ${previousName} → ${nextName}`,
+      author: "관리자",
+    }, ...(original?.history || [])] : (original?.history || listEditDraft.history || []);
+    const saved: Store = {
+      ...listEditDraft,
+      name: nextName,
+      history: nameHistory,
+      manager: normalizeManager(listEditDraft.manager),
+      brand: listEditDraft.brand.trim() || listEditDraft.name,
+      channel: listEditDraft.storeType === "매장" ? "매장" : "비매장",
+      status: normalizeStatus(listEditDraft.status),
+      memo: listEditDraft.memo?.trim() || "",
+      comparisonNote: listEditDraft.comparisonNote?.trim() || "",
+    };
+    setStores((prev) => {
+      const byCode = prev.some((row) => norm(row.code) === norm(saved.code));
+      return byCode ? prev.map((row) => norm(row.code) === norm(saved.code) ? saved : row) : [...prev, saved];
+    });
+    if (saved.manager && !managerConfigs.some((item) => normalizeManager(item.name) === normalizeManager(saved.manager))) {
+      setManagerConfigs((prev) => [...prev, { name: normalizeManager(saved.manager), active: true, order: prev.length + 1, canTarget: false }]);
+    }
+    setListEditDraft(saved);
+    alert(`${saved.name} 기준정보를 저장했습니다.`);
+  }
+
+  function addPreviousStoreMapping() {
+    if (!listEditDraft) return;
+    const oldCode = previousCodeDraft.trim();
+    const oldName = previousNameDraft.trim();
+    if (!oldCode && !oldName) return alert("이전 사업자번호 또는 이전 거래처명을 입력해주세요.");
+    const next: StoreCodeMapping = {
+      id: `monthly-map-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      oldCode,
+      oldName,
+      currentCode: listEditDraft.code,
+      currentName: listEditDraft.name,
+      memo: previousMemoDraft.trim() || "전년동월 비교용 이전 거래처 정보",
+    };
+    const withoutDuplicate = codeMappings.filter((mapping) => !(
+      norm(mapping.currentCode) === norm(listEditDraft.code) &&
+      norm(mapping.oldCode) === norm(oldCode) &&
+      normalizeStoreNameKey(mapping.oldName) === normalizeStoreNameKey(oldName)
+    ));
+    setCodeMappings([...withoutDuplicate, next]);
+    setPreviousCodeDraft("");
+    setPreviousNameDraft("");
+    setPreviousMemoDraft("");
+  }
+
+  function deletePreviousStoreMapping(id: string) {
+    if (!window.confirm("이 이전 거래처 정보를 삭제할까요?")) return;
+    setCodeMappings(codeMappings.filter((mapping) => mapping.id !== id));
+  }
+
+  async function migrateStoreSalesBetweenCodes(
+    oldCodeInput: string,
+    currentCodeInput: string,
+    busyKey: string,
+  ) {
+    const oldCode = norm(oldCodeInput);
+    const currentCode = norm(currentCodeInput);
+    if (!oldCode) return alert("이관할 기존 거래처코드를 입력해주세요.");
+    if (!currentCode) return alert("매출을 받을 현재 거래처코드를 입력해주세요.");
+    if (oldCode === currentCode) return alert("기존 거래처코드와 현재 거래처코드가 같습니다.");
+    const conflictingMapping = codeMappings.find((mapping) =>
+      norm(mapping.oldCode) === oldCode && isConfirmedStoreCodeMigration(mapping) &&
+      norm(mapping.currentCode) !== currentCode,
+    );
+    if (conflictingMapping) return alert(`기존 코드 ${oldCode}는 이미 다른 현재 코드 ${conflictingMapping.currentCode}로 이관 확정되어 있습니다.`);
+    if (storeCodeMigrationBusy) return;
+
+    const currentStore = totalRows.find((store) => norm(store.code) === currentCode)
+      || stores.find((store) => norm(store.code) === currentCode);
+    if (!currentStore) {
+      return alert(
+        `현재 거래처코드 ${currentCode}가 총 거래처 리스트에 없습니다.\n` +
+        "현재 사용할 정상 거래처코드를 먼저 총 거래처 리스트에서 확인해주세요.",
+      );
+    }
+
+    const oldStore = totalRows.find((store) => norm(store.code) === oldCode)
+      || stores.find((store) => norm(store.code) === oldCode);
+    const prevMonth = previousMonth(month);
+    const prevYearMonth = previousYearMonth(month);
+    const confirmed = window.confirm(
+      `${oldStore?.name || oldCode} (${oldCode})의 매출을\n` +
+      `${currentStore.name} (${currentCode})로 통합할까요?\n\n` +
+      `- 당월(${month}) 매출을 현재 코드로 이관합니다.\n` +
+      `- 전월(${prevMonth}) 매출과 전년동월(${prevYearMonth}) 매출도 현재 코드로 통합합니다.\n` +
+      `- 거래처명은 서로 달라도 이관됩니다.\n` +
+      `- 매출일자·품목·수량·단가·매출·이익은 그대로 유지됩니다.\n` +
+      `- 거래처코드/거래처명/담당자/매장구분은 현재 코드의 최신 일별이익현황 기준으로 변경됩니다.\n` +
+      `- 이관 완료 후 기존 코드는 총 거래처 리스트에서 제거됩니다.`,
+    );
+    if (!confirmed) return;
+
+    setStoreCodeMigrationBusy(busyKey);
+    try {
+      const [baseLoaded, prevMonthLoaded, prevYearLoaded] = await Promise.all([
+        loadV3SalesForMonth(month, ["current", "prevMonth", "prevYear"]),
+        loadV3SalesForMonth(prevMonth, ["current"]),
+        loadV3SalesForMonth(prevYearMonth, ["current"]),
+      ]);
+      if (!baseLoaded.available && !prevMonthLoaded.available && !prevYearLoaded.available) {
+        throw new Error("D1 매출 데이터를 불러올 수 없습니다.");
+      }
+
+      type MigrationSource = {
+        refMonth: string;
+        period: PeriodType;
+        rows: SalesRecord[];
+      };
+
+      const sources: MigrationSource[] = [
+        {
+          refMonth: month,
+          period: "current",
+          rows: baseLoaded.records.filter((row) =>
+            row.period === "current" && (row.refMonth || row.saleDate.slice(0, 7)) === month,
+          ),
+        },
+        {
+          refMonth: month,
+          period: "prevMonth",
+          rows: baseLoaded.records.filter((row) => row.period === "prevMonth" && row.refMonth === month),
+        },
+        {
+          refMonth: month,
+          period: "prevYear",
+          rows: baseLoaded.records.filter((row) => row.period === "prevYear" && row.refMonth === month),
+        },
+        {
+          refMonth: prevMonth,
+          period: "current",
+          rows: prevMonthLoaded.records.filter((row) =>
+            row.period === "current" && (row.refMonth || row.saleDate.slice(0, 7)) === prevMonth,
+          ),
+        },
+        {
+          refMonth: prevYearMonth,
+          period: "current",
+          rows: prevYearLoaded.records.filter((row) =>
+            row.period === "current" && (row.refMonth || row.saleDate.slice(0, 7)) === prevYearMonth,
+          ),
+        },
+      ];
+
+      // 현재 코드의 최신 일별이익현황 정보를 가장 우선해서 사용합니다.
+      const latestCurrentRow = [
+        ...baseLoaded.records,
+        ...prevMonthLoaded.records,
+        ...prevYearLoaded.records,
+      ]
+        .filter((row) => norm(row.storeCode) === currentCode)
+        .sort((a, b) => b.saleDate.localeCompare(a.saleDate))[0];
+
+      const targetStoreName = norm(latestCurrentRow?.storeName) || currentStore.name;
+      const targetManager = normalizeManagerCode(latestCurrentRow?.manager || currentStore.manager);
+      const targetStoreType = norm(latestCurrentRow?.storeType) || currentStore.storeType;
+      const targetChannel = norm(latestCurrentRow?.channel) || targetStoreType || currentStore.channel;
+      const targetBrand = displayBrand(currentStore.brand || latestCurrentRow?.brand || currentStore.name);
+
+      let migratedCount = 0;
+      const migratedSourceKeys = new Set<string>();
+
+      for (const source of sources) {
+        const oldRows = source.rows.filter((row) => norm(row.storeCode) === oldCode);
+        if (!oldRows.length) continue;
+
+        const sourceKey = `${source.refMonth}|${source.period}`;
+        if (migratedSourceKeys.has(sourceKey)) continue;
+        migratedSourceKeys.add(sourceKey);
+
+        const affectedDates = Array.from(new Set(oldRows.map((row) => row.saleDate))).sort();
+        for (const saleDate of affectedDates) {
+          const dateRows = source.rows
+            .filter((row) => row.saleDate === saleDate)
+            .map((row) => {
+              if (norm(row.storeCode) !== oldCode) return row;
+              return {
+                ...row,
+                id: `${row.period}|${row.refMonth}|${row.saleDate}|${currentCode}|${row.itemCode}|${row.itemName}|migrated-from:${oldCode}:${row.id}`,
+                storeCode: currentCode,
+                storeName: targetStoreName,
+                manager: targetManager,
+                storeType: targetStoreType,
+                channel: targetChannel,
+                brand: targetBrand,
+              };
+            });
+
+          await replaceV3SalesBatch({
+            period: source.period,
+            refMonth: source.refMonth,
+            fileName: `store-code-migration-${oldCode}-to-${currentCode}`,
+            uploadedDates: [saleDate],
+            rows: dateRows,
+          });
+        }
+        migratedCount += oldRows.length;
+      }
+
+      if (!migratedCount) {
+        // 매출은 이미 현재 코드로 정리됐지만 EST만 구 코드로 남은 경우를 지원합니다.
+        // 실제 매출이 없다는 이유로 코드 매핑을 누락시키지 않습니다.
+        const oldCodeEsts = ests.filter((entry) => norm(entry.storeCode) === oldCode);
+        const totalOldEst = oldCodeEsts.reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
+        const approved = window.confirm(
+          `${oldCode} 코드의 이관 대상 매출 행은 선택한 조회 범위에 없습니다.\n` +
+          `구 코드 EST: ${oldCodeEsts.length}건 / ${won(totalOldEst)}원\n\n` +
+          `${oldCode} → ${currentCode} 코드 연결을 확정할까요?\n` +
+          `확정하면 기존 EST는 현재 거래처로 연결되어 집계되며 원본 금액은 삭제되지 않습니다.\n` +
+          `기존 매출의 금액·수량·이익은 변경하지 않습니다.`,
+        );
+        if (!approved) return;
+      }
+
+      setStores((previous) => previous.filter((store) => norm(store.code) !== oldCode));
+      setTotalStoreMasterCodes((previous) => {
+        const next = new Set((previous || []).map((code) => norm(code)).filter(Boolean));
+        next.delete(oldCode);
+        next.add(currentCode);
+        return Array.from(next).sort();
+      });
+      // 매출 이관이 완료된 기존 코드는 다시 거래처 목록/매출현황에 나타나지 않도록
+      // 이전코드 -> 현재코드 이관 이력을 공유 설정에 남깁니다.
+      setCodeMappings((previous) => {
+        const withoutObsolete = previous.filter((mapping) =>
+          norm(mapping.oldCode) !== oldCode && norm(mapping.currentCode) !== oldCode,
+        );
+        const migrationMapping: StoreCodeMapping = {
+          id: `sales-migration-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          oldCode,
+          oldName: oldStore?.name || oldCode,
+          currentCode,
+          currentName: targetStoreName || currentStore.name,
+          memo: `${migratedCount ? "매출 이관 완료" : "코드 연결 확정"} (${new Date().toISOString()})`,
+        };
+        return [...withoutObsolete, migrationMapping];
+      });
+      setSales((previous) => previous.map((row) => {
+        if (norm(row.storeCode) !== oldCode) return row;
+        const rowMonth = row.refMonth || row.saleDate.slice(0, 7);
+        const shouldMigrate =
+          (row.period === "current" && [month, prevMonth, prevYearMonth].includes(rowMonth)) ||
+          ((row.period === "prevMonth" || row.period === "prevYear") && row.refMonth === month);
+        if (!shouldMigrate) return row;
+        return {
+          ...row,
+          id: `${row.period}|${row.refMonth}|${row.saleDate}|${currentCode}|${row.itemCode}|${row.itemName}|migrated-from:${oldCode}:${row.id}`,
+          storeCode: currentCode,
+          storeName: targetStoreName,
+          manager: targetManager,
+          storeType: targetStoreType,
+          channel: targetChannel,
+          brand: targetBrand,
+        };
+      }));
+
+      if (listEditCode && norm(listEditCode) === oldCode) {
+        setListEditCode(currentCode);
+        setListEditDraft(currentStore);
+      }
+      [month, prevMonth, prevYearMonth].forEach(invalidatePriorYearStoreHistory);
+      await salesActions.refresh();
+      setManualMigrationOldCode("");
+      setManualMigrationCurrentCode("");
+      setManualStoreMigrationOpen(false);
+      alert(
+        `${migratedCount.toLocaleString("ko-KR")}개 매출 행을 ${currentCode}로 연결했습니다.\n` +
+        `EST는 등록된 코드 이관 이력에 따라 현재 거래처로 합산됩니다.\n` +
+        `기존 코드 ${oldCode}는 총 거래처 리스트에서 제거했습니다.`,
+      );
+    } catch (error) {
+      console.error("거래처 코드 매출 이관 실패", error);
+      alert(`거래처 코드 매출 이관에 실패했습니다.\n${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setStoreCodeMigrationBusy("");
+    }
+  }
+
+  async function migratePreviousStoreSalesToCurrent(mapping: StoreCodeMapping) {
+    if (!listEditDraft) return;
+    await migrateStoreSalesBetweenCodes(mapping.oldCode, listEditDraft.code, mapping.id);
+  }
+
+  async function migrateManualStoreSales() {
+    await migrateStoreSalesBetweenCodes(
+      manualMigrationOldCode,
+      manualMigrationCurrentCode,
+      "manual-store-code-migration",
+    );
+  }
+
+  function saveReferenceDraft() {
+    if (!referenceDraft) return;
+    const saved: Store = {
+      ...referenceDraft,
+      manager: normalizeManager(referenceDraft.manager),
+      brand: referenceDraft.brand.trim() || referenceDraft.name,
+      channel: referenceDraft.storeType === "매장" ? "매장" : "비매장",
+      status: normalizeStatus(referenceDraft.status),
+      history: referenceDraft.history || [],
+    };
+    setStores((prev) => {
+      const exists = prev.some((row) => row.code === saved.code);
+      return exists
+        ? prev.map((row) => row.code === saved.code ? saved : row)
+        : [...prev, saved];
+    });
+    if (saved.manager && !managerConfigs.some((item) => normalizeManager(item.name) === normalizeManager(saved.manager))) {
+      setManagerConfigs((prev) => [...prev, { name: normalizeManager(saved.manager), active: true, order: prev.length + 1, canTarget: false }]);
+    }
+    setReferenceDraft(saved);
+    alert(`${saved.name} 기준정보를 저장했습니다.`);
+  }
+
+  function saveReferenceHistory() {
+    if (!referenceDraft || referenceDraft.status !== "기타") return;
+    const content = historyContent.trim();
+    if (!content) return alert("히스토리 내용을 입력해주세요.");
+    const entry: StoreHistoryEntry = {
+      id: `store-history-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      category: historyCategory,
+      content,
+      author: referenceDraft.manager || "",
+    };
+    const saved: Store = { ...referenceDraft, history: [entry, ...(referenceDraft.history || [])] };
+    const exists = stores.some((row) => row.code === saved.code);
+    setStores(exists
+      ? stores.map((row) => row.code === saved.code ? saved : row)
+      : [...stores, saved]);
+    setReferenceDraft(saved);
+    setHistoryContent("");
+  }
   const allVisibleSelected =
     visibleOtherRows.length > 0 &&
     visibleOtherRows.every((row) => selectedCodes.has(row.code));
@@ -15831,6 +18333,32 @@ function StoreListManagement({
     alert(`${label}를 ${value}(으)로 일괄 변경했습니다.`);
   }
 
+  function updateSingleStoreStatus(code: string, status: Store["status"]) {
+    setStores(totalRows.map((row) => row.code === code ? { ...row, status } : row));
+    if (status === "기타") setHistoryStoreCode(code);
+    else if (historyStoreCode === code) {
+      setHistoryStoreCode("");
+      setHistoryContent("");
+    }
+  }
+
+  function saveStoreHistory() {
+    const content = historyContent.trim();
+    if (!historyStoreCode) return;
+    if (!content) return alert("히스토리 내용을 입력해주세요.");
+    const target = totalRows.find((row) => row.code === historyStoreCode);
+    if (!target || target.status !== "기타") return alert("거래상태가 기타인 거래처만 히스토리를 작성할 수 있습니다.");
+    const entry: StoreHistoryEntry = {
+      id: `store-history-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      category: historyCategory,
+      content,
+      author: target.manager || "",
+    };
+    setStores(totalRows.map((row) => row.code === historyStoreCode ? { ...row, history: [entry, ...(row.history || [])] } : row));
+    setHistoryContent("");
+  }
+
   function addManager() {
     const value = normalizeManager(newManager);
     if (!value) return alert("추가할 담당자명을 입력해주세요.");
@@ -15856,6 +18384,30 @@ function StoreListManagement({
           : config,
       ),
     );
+  }
+
+  function deleteManagerConfig(name: string) {
+    const value = normalizeManager(name);
+    if (!value) return;
+    const assignedCount = totalRows.filter((row) => normalizeManager(row.manager) === value).length;
+    const assignedMessage = assignedCount
+      ? `\n현재 ${assignedCount.toLocaleString("ko-KR")}개 거래처의 기준정보에 지정되어 있습니다. 삭제하면 그 거래처의 기준정보 담당자는 미지정으로 변경됩니다.`
+      : "";
+    if (!window.confirm(`EST 담당자 '${value}'를 삭제할까요?${assignedMessage}`)) return;
+
+    setManagerConfigs((prev) =>
+      prev.filter((config) => normalizeManager(config.name) !== value),
+    );
+
+    if (assignedCount) {
+      setStores((prev) =>
+        prev.map((row) =>
+          normalizeManager(row.manager) === value ? { ...row, manager: "" } : row,
+        ),
+      );
+    }
+
+    if (bulkManager === value) setBulkManager("");
   }
 
   function deleteManager() {
@@ -15996,12 +18548,127 @@ function StoreListManagement({
     setNewChannel1("");
   }
 
+  function deleteStoreFromMaster(row: Store) {
+    const confirmed = window.confirm(
+      `${row.name} (${row.code}) 거래처를 총 거래처 리스트에서 삭제할까요?\n\n` +
+      "거래처 기준정보와 해당 거래처 코드 매핑만 삭제됩니다. 과거 매출 원본은 삭제하지 않습니다.",
+    );
+    if (!confirmed) return;
+
+    setStores(stores.filter((store) => norm(store.code) !== norm(row.code)));
+    setTotalStoreMasterCodes((previous) => previous.filter((code) => norm(code) !== norm(row.code)));
+    setCodeMappings(
+      codeMappings.filter(
+        (mapping) =>
+          norm(mapping.currentCode) !== norm(row.code) &&
+          norm(mapping.oldCode) !== norm(row.code),
+      ),
+    );
+    setSelectedCodes((previous) => {
+      const next = new Set(previous);
+      next.delete(row.code);
+      return next;
+    });
+  }
+
   function saveTotalList() {
     if (!window.confirm(
       `총 거래처 리스트 ${totalRows.length.toLocaleString("ko-KR")}건을 최종 거래처 기준으로 저장할까요?\n저장 후 매출현황과 거래처별 상세가 이 리스트를 기준으로 표시됩니다.`,
     )) return;
     setStores(totalRows);
     alert(`총 거래처 리스트 ${totalRows.length.toLocaleString("ko-KR")}건을 저장했습니다.`);
+  }
+
+  if (section === "reference" && referenceMode === "품목 관리") {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden pb-5">
+        <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
+          {(["거래처 기준정보", "EST 담당자 관리", "품목 관리"] as const).map((mode) => (
+            <button key={mode} type="button" onClick={() => setReferenceMode(mode)} className={`rounded-lg px-4 py-2 text-xs font-extrabold ${referenceMode === mode ? "bg-blue-600 text-white" : "bg-slate-50 text-slate-600 hover:bg-blue-50"}`}>{mode}</button>
+          ))}
+        </div>
+        <ItemMasterManagement sales={sales} itemMasters={itemMasters || []} setItemMasters={setItemMasters} month={month} />
+      </div>
+    );
+  }
+
+  if (section === "reference" && referenceMode === "EST 담당자 관리") {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto pb-5">
+        <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
+          {(["거래처 기준정보", "EST 담당자 관리", "품목 관리"] as const).map((mode) => (
+            <button key={mode} type="button" onClick={() => setReferenceMode(mode)} className={`rounded-lg px-4 py-2 text-xs font-extrabold ${referenceMode === mode ? "bg-blue-600 text-white" : "bg-slate-50 text-slate-600 hover:bg-blue-50"}`}>{mode}</button>
+          ))}
+        </div>
+        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
+          <div className="border-b border-slate-200 px-4 py-3">
+            <div><h2 className="text-sm font-black text-slate-900">EST 담당자 관리</h2><p className="mt-1 text-[11px] font-semibold text-slate-500">대시보드와 EST에서 사용할 담당자를 여기서 직접 추가·삭제할 수 있습니다. BM · YJ · SJ는 SCM으로 자동 통합됩니다.</p></div>
+            <div className="mt-3 flex max-w-[520px] items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 p-2">
+              <input value={newManager} onChange={(event) => setNewManager(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") addManager(); }} placeholder="신규 담당자 코드 입력 (예: JK)" className="h-10 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold outline-none focus:border-blue-500" />
+              <button type="button" onClick={addManager} className="h-10 shrink-0 rounded-lg bg-blue-600 px-5 text-xs font-black text-white hover:bg-blue-700">+ 담당자 추가</button>
+            </div>
+          </div>
+          <table className="w-full min-w-[720px] border-collapse text-center text-xs">
+            <thead><tr className="bg-slate-50 text-slate-700"><th className="border border-slate-200 px-3 py-2">담당자명</th><th className="border border-slate-200 px-3 py-2">EST 메뉴 사용</th><th className="border border-slate-200 px-3 py-2">표시 순서</th><th className="border border-slate-200 px-3 py-2">Target 입력 권한</th><th className="border border-slate-200 px-3 py-2">담당 거래처</th><th className="border border-slate-200 px-3 py-2">관리</th></tr></thead>
+            <tbody>{normalizedManagerConfigs.map((config) => { const assignedCount = totalRows.filter((row) => normalizeManager(row.manager) === config.name).length; return <tr key={config.name} className="hover:bg-blue-50/40"><td className="border border-slate-200 px-3 py-2"><div className="flex items-center justify-center gap-2"><span className="font-extrabold">{config.name}</span><button type="button" onClick={() => deleteManagerConfig(config.name)} className="rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[10px] font-black text-red-700 hover:bg-red-100">삭제</button></div></td><td className="border border-slate-200 px-3 py-2"><input type="checkbox" checked={config.active} onChange={(event) => updateManagerConfig(config.name, { active: event.target.checked })} className="h-4 w-4 accent-orange-500" /></td><td className="border border-slate-200 px-3 py-2"><input type="number" min={1} value={config.order} onChange={(event) => updateManagerConfig(config.name, { order: Math.max(1, Number(event.target.value) || 1) })} className="h-8 w-20 rounded-lg border border-slate-300 px-2 text-center font-bold" /></td><td className="border border-slate-200 px-3 py-2"><input type="checkbox" checked={config.canTarget} onChange={(event) => updateManagerConfig(config.name, { canTarget: event.target.checked })} className="h-4 w-4 accent-violet-600" /></td><td className="border border-slate-200 px-3 py-2 font-bold">{assignedCount.toLocaleString("ko-KR")}개</td><td className="border border-slate-200 px-3 py-2 text-[11px] font-bold text-slate-500">추가/삭제 즉시 저장</td></tr>; })}</tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  if (section === "reference" && referenceMode === "거래처 기준정보") {
+    const current = referenceDraft;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden pb-5">
+        <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
+          {(["거래처 기준정보", "EST 담당자 관리", "품목 관리"] as const).map((mode) => (
+            <button key={mode} type="button" onClick={() => setReferenceMode(mode)} className={`rounded-lg px-4 py-2 text-xs font-extrabold ${referenceMode === mode ? "bg-blue-600 text-white" : "bg-slate-50 text-slate-600 hover:bg-blue-50"}`}>{mode}</button>
+          ))}
+        </div>
+
+        <div className="grid min-h-0 flex-1 gap-3 overflow-hidden xl:grid-cols-[315px_minmax(0,1fr)]">
+          <aside className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="border-b border-slate-200 p-3">
+              <h2 className="text-sm font-black text-slate-900">거래처 검색</h2>
+              <div className="relative mt-3"><span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">⌕</span><input value={searchDraft} onChange={(event) => setSearchDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") setSearch(searchDraft.trim()); }} placeholder="거래처명, 사업자번호 검색" className="h-10 w-full rounded-xl border border-slate-300 bg-white pl-8 pr-3 text-xs font-semibold outline-none focus:border-blue-500" /></div>
+              <div className="mt-2 grid grid-cols-3 gap-1.5">
+                <select value={listManagerFilter} onChange={(event) => setListManagerFilter(event.target.value)} className="h-8 min-w-0 rounded-lg border border-slate-300 bg-white px-1 text-[11px] font-bold"><option value="">담당자</option>{managerOptions.map((manager) => <option key={manager} value={manager}>{manager}</option>)}</select>
+                <select value={listChannelFilter} onChange={(event) => setListChannelFilter(event.target.value)} className="h-8 min-w-0 rounded-lg border border-slate-300 bg-white px-1 text-[11px] font-bold"><option value="">채널</option><option value="매장">매장</option><option value="비매장">비매장</option></select>
+                <select value={listStatusFilter} onChange={(event) => setListStatusFilter(event.target.value)} className="h-8 min-w-0 rounded-lg border border-slate-300 bg-white px-1 text-[11px] font-bold"><option value="">거래상태</option><option value="거래중">거래중</option><option value="기타">기타</option><option value="거래종료">거래종료</option></select>
+              </div>
+              <div className="mt-2 flex items-center justify-between text-[10px] font-bold text-slate-400"><span>총 {referenceRows.length.toLocaleString("ko-KR")}개 거래처</span><button type="button" onClick={() => { setSearch(""); setSearchDraft(""); setListManagerFilter(""); setListChannelFilter(""); setListStatusFilter(""); }} className="text-blue-600 hover:underline">필터 초기화</button></div>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-2">
+              {referenceRows.map((row) => {
+                const activeRow = selectedReferenceStore?.code === row.code;
+                return <button key={row.code} type="button" onClick={() => setReferenceSelectedCode(row.code)} className={`mb-1.5 w-full rounded-xl border px-3 py-2.5 text-left transition ${activeRow ? "border-blue-200 bg-blue-50 shadow-sm" : "border-transparent hover:bg-slate-50"}`}><div className="flex items-center justify-between gap-2"><span className="truncate text-xs font-black text-slate-900">{row.name}</span><span className="text-blue-500">›</span></div><div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500"><span>{row.code}</span><span>·</span><span>{normalizeManager(row.manager) || "미지정"}</span><span>·</span><span>{row.storeType === "매장" ? "매장" : "비매장"}</span>{row.status !== "거래중" && <span className={`ml-auto rounded-full px-2 py-0.5 font-extrabold ${row.status === "기타" ? "bg-amber-100 text-amber-800" : "bg-slate-200 text-slate-600"}`}>{row.status}</span>}</div></button>;
+              })}
+              {!referenceRows.length && <div className="px-3 py-10 text-center text-xs font-semibold text-slate-400">검색 조건에 맞는 거래처가 없습니다.</div>}
+            </div>
+          </aside>
+
+          <main className="min-h-0 overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+            {!current ? <div className="flex h-full min-h-[420px] items-center justify-center text-sm font-bold text-slate-400">왼쪽에서 거래처를 선택해주세요.</div> : <div className="p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4"><div><div className="flex items-center gap-2"><h2 className="text-lg font-black text-slate-900">거래처 기준정보</h2><span className={`rounded-full px-2.5 py-1 text-[11px] font-extrabold ${current.status === "거래중" ? "bg-emerald-100 text-emerald-800" : current.status === "기타" ? "bg-amber-100 text-amber-800" : "bg-slate-200 text-slate-600"}`}>{current.status}</span></div><div className="mt-2 text-base font-black text-blue-700">{current.name}</div></div><button type="button" onClick={saveReferenceDraft} className="h-10 rounded-xl bg-blue-600 px-6 text-xs font-black text-white hover:bg-blue-700">저장</button></div>
+
+              <div className="mt-4 grid gap-x-5 gap-y-3 lg:grid-cols-2">
+                <label className="text-[11px] font-extrabold text-slate-600">사업자번호<input value={current.code} readOnly className="mt-1 h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-500" /></label>
+                <label className="text-[11px] font-extrabold text-slate-600">거래처명<input value={current.name} readOnly className="mt-1 h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700" /></label>
+                <label className="text-[11px] font-extrabold text-slate-600">담당자 <span className="font-semibold text-slate-400">· 기준정보 수정 가능 / 매출집계는 일별이익현황 우선</span><select value={normalizeManager(current.manager)} onChange={(event) => { const manager = normalizeManager(event.target.value); setReferenceDraft({ ...current, manager }); }} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold"><option value="">미지정</option>{managerOptions.map((manager) => <option key={manager} value={manager}>{manager}</option>)}</select></label>
+                <label className="text-[11px] font-extrabold text-slate-600">매장/비매장 <span className="font-semibold text-slate-400">· 일별이익현황 우선</span><select value={current.storeType === "매장" ? "매장" : "비매장"} onChange={(event) => { const value = event.target.value as StoreType; setReferenceDraft({ ...current, storeType: value, channel: value }); }} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold"><option value="매장">매장</option><option value="비매장">비매장</option></select></label>
+                <label className="text-[11px] font-extrabold text-slate-600">브랜드 <span className="font-semibold text-blue-500">· 기준정보 관리값</span><input list="unified-reference-brand-options" value={current.brand || current.name} onChange={(event) => setReferenceDraft({ ...current, brand: event.target.value })} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold outline-none focus:border-blue-500" /><datalist id="unified-reference-brand-options">{brandOptions.map((brand) => <option key={brand} value={brand} />)}</datalist></label>
+                <label className="text-[11px] font-extrabold text-slate-600">거래상태 <span className="font-semibold text-blue-500">· 기준정보 관리값</span><select value={current.status} onChange={(event) => setReferenceDraft({ ...current, status: event.target.value as Store["status"] })} className={`mt-1 h-10 w-full rounded-xl border px-3 text-xs font-black ${current.status === "거래중" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : current.status === "기타" ? "border-amber-300 bg-amber-50 text-amber-800" : "border-slate-300 bg-slate-100 text-slate-700"}`}><option value="거래중">거래중</option><option value="기타">기타</option><option value="거래종료">거래종료</option></select></label>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-blue-100 bg-blue-50/50 px-3 py-2 text-[11px] font-semibold text-slate-600">담당자는 이 화면에서 기준정보로 수정·저장할 수 있습니다. 실제 매출 집계의 담당자와 매장/비매장은 일별이익현황 값을 최우선으로 사용합니다. 브랜드와 거래상태는 이 화면에서 저장한 기준정보를 유지합니다. 신규 거래처의 브랜드 기본값은 거래처명입니다.</div>
+
+              {current.status === "기타" && <div className="mt-4 rounded-2xl border-2 border-amber-300 bg-amber-50 p-4 shadow-sm"><div className="flex items-center justify-between"><div><h3 className="text-sm font-black text-amber-950">기타 히스토리</h3><p className="mt-1 text-[11px] font-semibold text-amber-800">거래상태가 기타일 때만 새 기록을 작성할 수 있습니다.</p></div></div><div className="mt-3 grid gap-2 lg:grid-cols-[150px_minmax(0,1fr)_110px]"><select value={historyCategory} onChange={(event) => setHistoryCategory(event.target.value as StoreHistoryEntry["category"])} className="h-10 rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold"><option value="일시중단">일시중단</option><option value="휴업">휴업</option><option value="폐업확인중">폐업확인중</option><option value="재거래예정">재거래예정</option><option value="담당자변경">담당자변경</option><option value="기타">기타</option></select><input value={historyContent} onChange={(event) => setHistoryContent(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") saveReferenceHistory(); }} placeholder="히스토리 내용을 입력하세요" className="h-10 rounded-xl border border-amber-300 bg-white px-3 text-xs font-semibold outline-none focus:border-amber-500" /><button type="button" onClick={saveReferenceHistory} className="h-10 rounded-xl bg-amber-600 px-3 text-xs font-black text-white hover:bg-amber-700">히스토리 저장</button></div><div className="mt-3 overflow-hidden rounded-xl border border-amber-200 bg-white">{(current.history || []).length ? (current.history || []).map((entry) => <div key={entry.id} className="grid gap-2 border-b border-amber-100 px-3 py-2 text-[11px] last:border-b-0 lg:grid-cols-[145px_100px_minmax(0,1fr)_70px]"><span className="font-bold text-slate-500">{new Date(entry.createdAt).toLocaleString("ko-KR")}</span><span className="font-extrabold text-amber-800">{entry.category}</span><span className="font-semibold text-slate-800">{entry.content}</span><span className="text-right font-bold text-slate-500">{entry.author || "-"}</span></div>) : <div className="px-3 py-5 text-center text-xs font-semibold text-slate-400">아직 저장된 히스토리가 없습니다.</div>}</div></div>}
+            </div>}
+          </main>
+        </div>
+      </div>
+    );
   }
 
   if (section === "reference" && otherTab === "품목 관리") {
@@ -16046,6 +18713,7 @@ function StoreListManagement({
       return "bg-blue-100 text-blue-800";
     if (["당월 미거래"].includes(label))
       return "bg-slate-200 text-slate-700";
+    if (label === "기타") return "bg-violet-100 text-violet-800";
     return "bg-amber-100 text-amber-900";
   };
 
@@ -16130,7 +18798,7 @@ function StoreListManagement({
                       : otherTab === "채널 관리"
                         ? "매장 또는 비매장 입력 후 Enter"
                         : otherTab === "거래상태 관리"
-                          ? "거래중지·거래종료·거래중 입력 후 Enter"
+                          ? "거래중·거래종료·기타 입력 후 Enter"
                           : "검색어 입력 후 Enter"}
                 className="h-8 w-[300px] rounded-lg border border-slate-300 px-3 text-xs outline-none focus:border-blue-500"
               />
@@ -16147,11 +18815,47 @@ function StoreListManagement({
                   검색 초기화
                 </button>
               )}
+              {section === "list" && (
+                <button
+                  type="button"
+                  onClick={() => setManualStoreMigrationOpen(true)}
+                  className="h-8 rounded-lg border border-violet-300 bg-violet-50 px-3 text-xs font-black text-violet-700 hover:bg-violet-100"
+                >
+                  거래처 매출 이관
+                </button>
+              )}
               {section === "list" && listTab === "총 거래처 리스트" && (
                 <button type="button" onClick={saveTotalList} className="h-8 rounded-lg bg-blue-600 px-3 text-xs font-bold text-white hover:bg-blue-700">총 리스트 저장</button>
               )}
             </div>
           </div>
+
+          {section === "list" && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5">
+              <span className="text-[11px] font-extrabold text-slate-500">빠른 필터</span>
+              {listTab === "기존거래처 리스트" ? (
+                <>
+                  <select value={listComparisonFilter} onChange={(event) => setListComparisonFilter(event.target.value)} className="h-8 min-w-[145px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold">
+                    <option value="">비교결과 전체</option>{comparisonResultOptions.map((label) => <option key={label} value={label}>{label}</option>)}
+                  </select>
+                  <select value={listManagerFilter} onChange={(event) => setListManagerFilter(event.target.value)} className="h-8 min-w-[120px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold">
+                    <option value="">담당자 전체</option>{managerOptions.map((manager) => <option key={manager} value={manager}>{manager}</option>)}
+                  </select>
+                  <select value={listChannelFilter} onChange={(event) => setListChannelFilter(event.target.value)} className="h-8 min-w-[120px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold">
+                    <option value="">채널 전체</option><option value="매장">매장</option><option value="비매장">비매장</option>
+                  </select>
+                </>
+              ) : (
+                <>
+                  <select value={listManagerFilter} onChange={(event) => setListManagerFilter(event.target.value)} className="h-8 min-w-[120px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold"><option value="">담당자 전체</option>{managerOptions.map((manager) => <option key={manager} value={manager}>{manager}</option>)}</select>
+                  <select value={listChannelFilter} onChange={(event) => setListChannelFilter(event.target.value)} className="h-8 min-w-[120px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold"><option value="">채널 전체</option><option value="매장">매장</option><option value="비매장">비매장</option></select>
+                  <select value={listStatusFilter} onChange={(event) => setListStatusFilter(event.target.value)} className="h-8 min-w-[120px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold"><option value="">거래상태 전체</option><option value="거래중">거래중</option><option value="거래종료">거래종료</option><option value="기타">기타</option></select>
+                </>
+              )}
+              {(listComparisonFilter || listManagerFilter || listChannelFilter || listStatusFilter) && <button type="button" onClick={() => { setListComparisonFilter(""); setListManagerFilter(""); setListChannelFilter(""); setListStatusFilter(""); }} className="h-8 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-600">필터 초기화</button>}
+              <span className="ml-auto text-[11px] font-bold text-slate-500">표시 {(listTab === "기존거래처 리스트" ? visibleExistingRows.length : visibleTotalRows.length).toLocaleString("ko-KR")}개</span>
+            </div>
+          )}
 
           {section === "reference" && (
             <>
@@ -16216,7 +18920,7 @@ function StoreListManagement({
                     <select value={bulkStatus} onChange={(event) => setBulkStatus(event.target.value as "" | Store["status"])} className="h-8 min-w-[150px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold">
                       <option value="">거래상태 선택</option>
                       <option value="거래중">거래중</option>
-                      <option value="거래중단">거래중단</option>
+                      <option value="기타">기타</option>
                       <option value="거래종료">거래종료</option>
                     </select>
                     <button type="button" onClick={() => applyBulkChange("status")} className="h-8 rounded-lg bg-violet-600 px-3 text-xs font-bold text-white">거래상태 일괄 수정</button>
@@ -16225,8 +18929,13 @@ function StoreListManagement({
               </div>
               )}
               {otherTab === "담당자 관리" && managerSubTab === "EST 담당자 관리" && (
-                <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200 bg-white">
-                  <table className="w-full min-w-[720px] border-collapse text-center text-xs">
+                <div className="mt-3 overflow-hidden rounded-xl border border-slate-200 bg-white">
+                  <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-blue-50/60 p-3">
+                    <input value={newManager} onChange={(event) => setNewManager(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") addManager(); }} placeholder="신규 담당자 코드 (예: JK)" className="h-9 min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold outline-none focus:border-blue-500" />
+                    <button type="button" onClick={addManager} className="h-9 rounded-lg bg-blue-600 px-4 text-xs font-black text-white hover:bg-blue-700">+ 담당자 추가</button>
+                  </div>
+                  <div className="overflow-x-auto">
+                  <table className="w-full min-w-[780px] border-collapse text-center text-xs">
                     <thead>
                       <tr className="bg-slate-50 text-slate-700">
                         <th className="border border-slate-200 px-3 py-2">담당자명</th>
@@ -16234,6 +18943,7 @@ function StoreListManagement({
                         <th className="border border-slate-200 px-3 py-2">표시 순서</th>
                         <th className="border border-slate-200 px-3 py-2">Target 입력 권한</th>
                         <th className="border border-slate-200 px-3 py-2">담당 거래처</th>
+                        <th className="border border-slate-200 px-3 py-2">관리</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -16252,13 +18962,15 @@ function StoreListManagement({
                               <input type="checkbox" checked={config.canTarget} onChange={(event) => updateManagerConfig(config.name, { canTarget: event.target.checked })} className="h-4 w-4 accent-violet-600" />
                             </td>
                             <td className="border border-slate-200 px-3 py-2 font-bold text-slate-700">{assignedCount.toLocaleString("ko-KR")}개</td>
+                            <td className="border border-slate-200 px-3 py-2"><button type="button" onClick={() => deleteManagerConfig(config.name)} className="rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-[10px] font-black text-red-700 hover:bg-red-100">삭제</button></td>
                           </tr>
                         );
                       })}
                     </tbody>
                   </table>
+                  </div>
                   <div className="border-t border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold text-slate-500">
-                    사용 체크된 담당자만 EST 입력 왼쪽 메뉴에 표시되며, 표시 순서와 Target 입력 권한도 즉시 연동됩니다.
+                    사용 체크된 담당자만 EST 입력 왼쪽 메뉴에 표시되며, 표시 순서와 Target 입력 권한도 즉시 연동됩니다. BM · YJ · SJ는 자동으로 SCM으로 통합됩니다.
                   </div>
                 </div>
               )}
@@ -16290,30 +19002,61 @@ function StoreListManagement({
       <div className="min-h-0 overflow-hidden rounded-2xl border-2 border-slate-400 bg-white shadow-sm">
         <div className="min-h-0 flex-1 overflow-auto pb-8 pr-2" style={{ height: "clamp(420px, calc(100vh - 285px), 760px)" }}>
           {listTab === "기존거래처 리스트" && (
-            <table className="w-full min-w-[1250px] border-separate border-spacing-0 text-center text-xs whitespace-nowrap">
-              <thead>
-                <tr className="bg-slate-100">
-                  <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">사업자번호</th>
-                  <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">거래처명</th>
-                  <th className="sticky top-0 z-20 border border-slate-300 bg-blue-50 px-3 py-2">전월 매출</th>
-                  <th className="sticky top-0 z-20 border border-slate-300 bg-orange-50 px-3 py-2">당월 매출</th>
-                  <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">비교 결과</th>
-                  <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">확인 내용</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleExistingRows.map((row) => (
-                  <tr key={`${row.code}|${row.name}`} className="hover:bg-orange-50/50">
-                    <td className="border border-slate-300 px-3 py-2">{row.code}</td>
-                    <td className="border border-slate-300 px-3 py-2 text-left font-semibold">{row.name}</td>
-                    <td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(row.prevAmount)}</td>
-                    <td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(row.currentAmount)}</td>
-                    <td className="border border-slate-300 px-3 py-2"><span className={`rounded-full px-3 py-1 font-bold ${badgeClass(row.statusLabel)}`}>{row.statusLabel}</span></td>
-                    <td className="border border-slate-300 px-3 py-2 text-left text-slate-600">{row.note}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="grid h-full min-h-0 grid-cols-[minmax(520px,0.92fr)_minmax(620px,1.08fr)] divide-x-2 divide-slate-300 overflow-hidden">
+              <div className="min-h-0 overflow-auto pr-2">
+              <table className="w-full min-w-[1250px] border-separate border-spacing-0 text-center text-xs whitespace-nowrap">
+                <thead><tr className="bg-slate-100"><th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">사업자번호</th><th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">거래처명</th><th className="sticky top-0 z-20 border border-slate-300 bg-blue-50 px-3 py-2">전월 매출</th><th className="sticky top-0 z-20 border border-slate-300 bg-orange-50 px-3 py-2">당월 매출</th><th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">비교 결과</th><th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">확인 내용</th></tr></thead>
+                <tbody>{visibleExistingRows.map((row) => <tr key={`${row.code}|${row.name}`} onClick={() => openListStoreEditor(row)} className="cursor-pointer hover:bg-orange-50/50"><td className="border border-slate-300 px-3 py-2">{row.code}</td><td className="border border-slate-300 px-3 py-2 text-left font-semibold text-blue-700 hover:underline">{row.name}</td><td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(row.prevAmount)}</td><td className="border border-slate-300 px-3 py-2 text-right font-semibold">{won(row.currentAmount)}</td><td className="border border-slate-300 px-3 py-2"><span className={`rounded-full px-3 py-1 font-bold ${badgeClass(row.statusLabel)}`}>{row.statusLabel}</span></td><td className="border border-slate-300 px-3 py-2 text-left text-slate-600">{row.note}</td></tr>)}</tbody>
+              </table>
+
+              </div>
+              <div className="min-h-0 overflow-y-auto bg-white pl-2">
+                {listEditDraft ? (
+              <div className="p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+                  <div>
+                    <div className="flex items-center gap-2"><h2 className="text-lg font-black text-slate-900">거래처 기준정보</h2><span className={`rounded-full px-2.5 py-1 text-[11px] font-extrabold ${listEditDraft.status === "거래중" ? "bg-emerald-100 text-emerald-800" : listEditDraft.status === "기타" ? "bg-amber-100 text-amber-800" : "bg-slate-200 text-slate-600"}`}>{listEditDraft.status}</span></div>
+                    <button type="button" title="거래처명 변경 이력 확인" onClick={() => setNameHistoryOpen(true)} className="mt-2 text-left text-base font-black text-blue-700 hover:underline">{listEditDraft.name}</button>
+                  </div>
+                  <div className="flex gap-2"><button type="button" onClick={() => { setListEditCode(""); setListEditDraft(null); }} className="h-10 rounded-xl border border-slate-300 bg-white px-4 text-xs font-black text-slate-700 hover:bg-slate-50">← 목록으로 돌아가기</button><button type="button" onClick={saveListEditDraft} className="h-10 rounded-xl bg-blue-600 px-6 text-xs font-black text-white hover:bg-blue-700">저장</button></div>
+                </div>
+
+                {nameHistoryOpen && (
+                  <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50/40 p-3 text-xs">
+                    <div className="flex items-center justify-between"><strong>거래처명 변경 이력 · {listEditDraft.code}</strong><button type="button" onClick={() => setNameHistoryOpen(false)} className="font-bold text-blue-700">닫기 ×</button></div>
+                    {(listEditDraft.history || []).filter((entry) => entry.content.startsWith("거래처명 변경:")).length ? (
+                      <div className="mt-2 space-y-1">{(listEditDraft.history || []).filter((entry) => entry.content.startsWith("거래처명 변경:")).map((entry) => <div key={entry.id} className="rounded-lg bg-white px-3 py-2"><span className="mr-3 text-slate-500">{entry.createdAt.slice(0, 10)}</span>{entry.content}</div>)}</div>
+                    ) : <p className="mt-2 text-slate-500">기록된 거래처명 변경 이력이 없습니다. 기존 변경 내역은 자동으로 복원되지 않습니다.</p>}
+                  </div>
+                )}
+                <div className="mt-4 grid gap-x-5 gap-y-3 lg:grid-cols-2">
+                  <label className="text-[11px] font-extrabold text-slate-600">사업자번호<input value={listEditDraft.code} readOnly className="mt-1 h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-500" /></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">거래처명 · 변경 시 저장 후 이력 기록<input value={listEditDraft.name} onChange={(event) => setListEditDraft({ ...listEditDraft, name: event.target.value })} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700" /></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">담당자 <span className="font-semibold text-slate-400">· 기준정보 수정 가능</span><select value={normalizeManager(listEditDraft.manager)} onChange={(event) => setListEditDraft({ ...listEditDraft, manager: normalizeManager(event.target.value) })} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold"><option value="">미지정</option>{managerOptions.map((manager) => <option key={manager} value={manager}>{manager}</option>)}</select></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">매장/비매장<select value={listEditDraft.storeType === "매장" ? "매장" : "비매장"} onChange={(event) => { const value = event.target.value as StoreType; setListEditDraft({ ...listEditDraft, storeType: value, channel: value }); }} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold"><option value="매장">매장</option><option value="비매장">비매장</option></select></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">브랜드 <span className="font-semibold text-blue-500">· 기준정보 관리값</span><input list="monthly-list-brand-options" value={listEditDraft.brand || listEditDraft.name} onChange={(event) => setListEditDraft({ ...listEditDraft, brand: event.target.value })} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold outline-none focus:border-blue-500" /><datalist id="monthly-list-brand-options">{brandOptions.map((brand) => <option key={brand} value={brand} />)}</datalist></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">거래상태 <span className="font-semibold text-blue-500">· 기준정보 관리값</span><select value={listEditDraft.status} onChange={(event) => setListEditDraft({ ...listEditDraft, status: event.target.value as Store["status"] })} className={`mt-1 h-10 w-full rounded-xl border px-3 text-xs font-black ${listEditDraft.status === "거래중" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : listEditDraft.status === "기타" ? "border-amber-300 bg-amber-50 text-amber-800" : "border-slate-300 bg-slate-100 text-slate-700"}`}><option value="거래중">거래중</option><option value="기타">기타</option><option value="거래종료">거래종료</option></select></label>
+                  <label className="lg:col-span-2 text-[11px] font-extrabold text-slate-600">거래처 메모 <span className="font-semibold text-slate-400">· 특이사항 / 변경 사유 / 관리 메모</span><textarea value={listEditDraft.memo || ""} onChange={(event) => setListEditDraft({ ...listEditDraft, memo: event.target.value })} rows={3} placeholder="예: 사업자번호 변경, 전년동월 비교 시 이전 코드 포함" className="mt-1 w-full resize-y rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold outline-none focus:border-blue-500" /></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">비교 결과 수동 분류<select value={listEditDraft.comparisonResultOverride || ""} onChange={(event) => setListEditDraft({ ...listEditDraft, comparisonResultOverride: event.target.value === "기타" ? "기타" : undefined, comparisonNote: event.target.value === "기타" ? listEditDraft.comparisonNote : "" })} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold"><option value="">자동 판정</option><option value="기타">기타</option></select></label>
+                  <label className="text-[11px] font-extrabold text-slate-600">기타 내용<input value={listEditDraft.comparisonNote || ""} disabled={listEditDraft.comparisonResultOverride !== "기타"} onChange={(event) => setListEditDraft({ ...listEditDraft, comparisonNote: event.target.value })} placeholder={listEditDraft.comparisonResultOverride === "기타" ? "기타 분류 내용을 입력하세요" : "'기타' 선택 시 입력 가능"} className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold disabled:bg-slate-100 disabled:text-slate-400" /></label>
+                </div>
+
+                <div className="mt-5 rounded-2xl border border-blue-200 bg-blue-50/40 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="text-sm font-black text-slate-900">이전 거래처 정보 <span className="text-blue-600">(전년동월 비교용)</span></h3><p className="mt-1 text-[11px] font-semibold text-slate-500">사업자번호나 거래처명이 바뀐 경우 이전 정보를 현재 거래처에 연결합니다. 현재 리스트에는 하나의 거래처로 표시됩니다. 매출 이관은 당월·전월·전년동월의 기존 코드 매출일자를 유지한 채 현재 코드로 통합합니다.</p></div></div>
+                  <div className="mt-3 grid gap-2 lg:grid-cols-[180px_minmax(220px,1fr)_minmax(220px,1fr)_100px]"><input value={previousCodeDraft} onChange={(event) => setPreviousCodeDraft(event.target.value)} placeholder="이전 사업자번호" className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold" /><input value={previousNameDraft} onChange={(event) => setPreviousNameDraft(event.target.value)} placeholder="이전 거래처명" className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold" /><input value={previousMemoDraft} onChange={(event) => setPreviousMemoDraft(event.target.value)} placeholder="메모 (선택)" className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold" /><button type="button" onClick={addPreviousStoreMapping} className="h-10 rounded-xl bg-blue-600 px-3 text-xs font-black text-white hover:bg-blue-700">+ 추가</button></div>
+                  <div className="mt-3 overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    {codeMappings.filter((mapping) => norm(mapping.currentCode) === norm(listEditDraft.code)).length ? <table className="w-full border-collapse text-center text-[11px]"><thead><tr className="bg-slate-50"><th className="border border-slate-200 px-2 py-2">이전 사업자번호</th><th className="border border-slate-200 px-2 py-2">이전 거래처명</th><th className="border border-slate-200 px-2 py-2">메모</th><th className="w-24 border border-slate-200 px-2 py-2">매출 통합</th><th className="w-16 border border-slate-200 px-2 py-2">삭제</th></tr></thead><tbody>{codeMappings.filter((mapping) => norm(mapping.currentCode) === norm(listEditDraft.code)).map((mapping) => <tr key={mapping.id}><td className="border border-slate-200 px-2 py-2 font-bold">{mapping.oldCode || "-"}</td><td className="border border-slate-200 px-2 py-2 text-left font-semibold">{mapping.oldName || "-"}</td><td className="border border-slate-200 px-2 py-2 text-left text-slate-600">{mapping.memo || "-"}</td><td className="border border-slate-200 px-2 py-2"><button type="button" disabled={!mapping.oldCode || Boolean(storeCodeMigrationBusy)} onClick={() => migratePreviousStoreSalesToCurrent(mapping)} className="rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 font-black text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-40">{storeCodeMigrationBusy === mapping.id ? "이관 중..." : "매출 이관"}</button></td><td className="border border-slate-200 px-2 py-2"><button type="button" disabled={Boolean(storeCodeMigrationBusy)} onClick={() => deletePreviousStoreMapping(mapping.id)} className="rounded-lg border border-red-200 bg-red-50 px-2 py-1 font-black text-red-600 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40">삭제</button></td></tr>)}</tbody></table> : <div className="px-3 py-5 text-center text-xs font-semibold text-slate-400">등록된 이전 거래처 정보가 없습니다.</div>}
+                  </div>
+                </div>
+              </div>
+
+                ) : (
+                  <div className="flex h-full min-h-[420px] items-center justify-center p-8 text-center">
+                    <div><div className="text-sm font-black text-slate-600">수정할 거래처를 선택해주세요.</div><div className="mt-2 text-[11px] font-semibold text-slate-400">왼쪽 거래처 리스트는 독립적으로 스크롤되며, 선택한 거래처의 편집 화면은 오른쪽에 고정됩니다.</div></div>
+                  </div>
+                )}
+              </div>
+            </div>
           )}
 
           {listTab === "전년동월 리스트" && (
@@ -16351,8 +19094,10 @@ function StoreListManagement({
                   <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">거래처명</th>
                   <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">담당자</th>
                   <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">채널</th>
+                  <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">매장구분</th>
                   <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">브랜드</th>
                   <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">상태</th>
+                  <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">관리</th>
                 </tr>
               </thead>
               <tbody>
@@ -16364,7 +19109,16 @@ function StoreListManagement({
                     <td className="border border-slate-300 px-3 py-2">{row.channel}</td>
                     <td className="border border-slate-300 px-3 py-2">{row.storeType}</td>
                     <td className="border border-slate-300 px-3 py-2 text-left">{row.brand}</td>
-                    <td className="border border-slate-300 px-3 py-2"><span className={`rounded-full px-3 py-1 font-bold ${row.status === "거래중" ? "bg-emerald-100 text-emerald-800" : row.status === "거래중단" ? "bg-amber-100 text-amber-900" : "bg-slate-200 text-slate-700"}`}>{row.status}</span></td>
+                    <td className="border border-slate-300 px-3 py-2"><span className={`rounded-full px-3 py-1 font-bold ${row.status === "거래중" ? "bg-emerald-100 text-emerald-800" : row.status === "기타" ? "bg-amber-100 text-amber-900" : "bg-slate-200 text-slate-700"}`}>{row.status}</span></td>
+                    <td className="border border-slate-300 px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={() => deleteStoreFromMaster(row)}
+                        className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-black text-red-700 hover:bg-red-100"
+                      >
+                        삭제
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -16453,9 +19207,16 @@ function StoreListManagement({
                         )}
                       </td>
                       <td className="border border-slate-300 px-3 py-2">
-                        <span className={`rounded-full px-3 py-1 font-bold ${row.status === "거래중" ? "bg-emerald-100 text-emerald-800" : row.status === "거래중단" ? "bg-amber-100 text-amber-900" : "bg-slate-200 text-slate-700"}`}>
-                          {row.status}
-                        </span>
+                        {otherTab === "거래상태 관리" ? (
+                          <div className="flex items-center justify-center gap-1.5" onClick={(event) => event.stopPropagation()}>
+                            <select value={row.status} onChange={(event) => updateSingleStoreStatus(row.code, event.target.value as Store["status"])} className={`h-8 rounded-lg border px-2 text-xs font-extrabold ${row.status === "거래중" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : row.status === "기타" ? "border-amber-300 bg-amber-50 text-amber-800" : "border-slate-300 bg-slate-100 text-slate-700"}`}>
+                              <option value="거래중">거래중</option><option value="거래종료">거래종료</option><option value="기타">기타</option>
+                            </select>
+                            {row.status === "기타" && <button type="button" onClick={() => setHistoryStoreCode(row.code)} className="h-8 rounded-lg border border-amber-300 bg-amber-50 px-2 text-[11px] font-extrabold text-amber-800 hover:bg-amber-100">히스토리</button>}
+                          </div>
+                        ) : (
+                          <span className={`rounded-full px-3 py-1 font-bold ${row.status === "거래중" ? "bg-emerald-100 text-emerald-800" : row.status === "기타" ? "bg-amber-100 text-amber-900" : "bg-slate-200 text-slate-700"}`}>{row.status}</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -16470,11 +19231,70 @@ function StoreListManagement({
               </tbody>
             </table>
           )}
+          {section === "reference" && otherTab === "거래상태 관리" && historyStoreCode && (() => {
+            const historyStore = totalRows.find((row) => row.code === historyStoreCode);
+            if (!historyStore || historyStore.status !== "기타") return null;
+            return (
+              <div className="m-3 rounded-2xl border-2 border-amber-300 bg-amber-50 p-4 shadow-sm">
+                <div className="flex items-start justify-between gap-3">
+                  <div><div className="text-sm font-black text-amber-950">기타 거래처 히스토리 · {historyStore.name}</div><div className="mt-1 text-[11px] font-semibold text-amber-800">거래상태가 기타일 때만 새 기록을 작성할 수 있습니다.</div></div>
+                  <button type="button" onClick={() => { setHistoryStoreCode(""); setHistoryContent(""); }} className="rounded-lg px-2 py-1 text-sm font-black text-amber-700 hover:bg-amber-100">×</button>
+                </div>
+                <div className="mt-3 grid gap-2 lg:grid-cols-[150px_minmax(0,1fr)_110px]">
+                  <select value={historyCategory} onChange={(event) => setHistoryCategory(event.target.value as StoreHistoryEntry["category"])} className="h-10 rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold">
+                    <option value="일시중단">일시중단</option><option value="휴업">휴업</option><option value="폐업확인중">폐업확인중</option><option value="재거래예정">재거래예정</option><option value="담당자변경">담당자변경</option><option value="기타">기타</option>
+                  </select>
+                  <input value={historyContent} onChange={(event) => setHistoryContent(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") saveStoreHistory(); }} placeholder="히스토리 내용을 입력하세요" className="h-10 rounded-xl border border-amber-300 bg-white px-3 text-xs font-semibold outline-none focus:border-amber-500" />
+                  <button type="button" onClick={saveStoreHistory} className="h-10 rounded-xl bg-amber-600 px-3 text-xs font-black text-white hover:bg-amber-700">히스토리 저장</button>
+                </div>
+                <div className="mt-3 overflow-hidden rounded-xl border border-amber-200 bg-white">
+                  {(historyStore.history || []).length ? (historyStore.history || []).map((entry) => <div key={entry.id} className="grid gap-2 border-b border-amber-100 px-3 py-2 text-[11px] last:border-b-0 lg:grid-cols-[130px_90px_minmax(0,1fr)_70px]"><span className="font-bold text-slate-500">{new Date(entry.createdAt).toLocaleString("ko-KR")}</span><span className="font-extrabold text-amber-800">{entry.category}</span><span className="font-semibold text-slate-800">{entry.content}</span><span className="text-right font-bold text-slate-500">{entry.author || "-"}</span></div>) : <div className="px-3 py-5 text-center text-xs font-semibold text-slate-400">아직 저장된 히스토리가 없습니다.</div>}
+                </div>
+              </div>
+            );
+          })()}
           {section === "reference" && listTab === "기타 관리" && !(otherTab === "담당자 관리" && managerSubTab === "EST 담당자 관리") && (
             <div className="border-t-4 border-slate-500 bg-slate-100 px-4 py-2 text-center text-[11px] font-extrabold text-slate-600">표 끝</div>
           )}
         </div>
       </div>
+      {manualStoreMigrationOpen && (
+        <div
+          className="fixed inset-0 z-[260] flex items-center justify-center bg-slate-950/45 p-4"
+          onMouseDown={(event) => { if (event.target === event.currentTarget && !storeCodeMigrationBusy) setManualStoreMigrationOpen(false); }}
+        >
+          <div className="w-full max-w-2xl overflow-hidden rounded-2xl border border-violet-200 bg-white shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-violet-50 px-5 py-4">
+              <div>
+                <h3 className="text-base font-black text-slate-900">거래처 매출 이관</h3>
+                <p className="mt-1 text-[11px] font-semibold text-slate-500">거래처코드와 거래처명이 서로 달라도, 같은 사장님/같은 실제 거래처라면 기존 코드의 매출을 현재 코드로 통합할 수 있습니다.</p>
+              </div>
+              <button type="button" disabled={Boolean(storeCodeMigrationBusy)} onClick={() => setManualStoreMigrationOpen(false)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-600 disabled:opacity-40">닫기</button>
+            </div>
+            <div className="space-y-4 p-5">
+              <div className="grid gap-3 md:grid-cols-2">
+                <label className="text-[11px] font-extrabold text-slate-600">
+                  기존 거래처코드 <span className="font-semibold text-red-500">· 없어질 코드</span>
+                  <input value={manualMigrationOldCode} onChange={(event) => setManualMigrationOldCode(event.target.value)} placeholder="예: 1234567891" className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold outline-none focus:border-violet-500" />
+                  {manualMigrationOldCode.trim() && <span className="mt-1 block text-[10px] font-semibold text-slate-400">{totalRows.find((row) => norm(row.code) === norm(manualMigrationOldCode))?.name || "총 거래처 리스트에 없는 코드도 매출 데이터에 존재하면 이관할 수 있습니다."}</span>}
+                </label>
+                <label className="text-[11px] font-extrabold text-slate-600">
+                  현재 거래처코드 <span className="font-semibold text-emerald-600">· 남길 코드</span>
+                  <input value={manualMigrationCurrentCode} onChange={(event) => setManualMigrationCurrentCode(event.target.value)} placeholder="예: 5678912345" className="mt-1 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold outline-none focus:border-violet-500" />
+                  {manualMigrationCurrentCode.trim() && <span className="mt-1 block text-[10px] font-semibold text-slate-400">{totalRows.find((row) => norm(row.code) === norm(manualMigrationCurrentCode))?.name || "현재 코드는 총 거래처 리스트에 존재해야 합니다."}</span>}
+                </label>
+              </div>
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] font-semibold leading-5 text-amber-900">
+                기준월 {month}의 당월 매출과 전월({previousMonth(month)}), 전년동월({previousYearMonth(month)}) 매출을 함께 현재 코드로 통합합니다. 매출일자·품목·수량·단가·매출·이익금액은 그대로 유지됩니다.
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" disabled={Boolean(storeCodeMigrationBusy)} onClick={() => setManualStoreMigrationOpen(false)} className="h-10 rounded-xl border border-slate-300 bg-white px-4 text-xs font-bold text-slate-600 disabled:opacity-40">취소</button>
+                <button type="button" disabled={Boolean(storeCodeMigrationBusy) || !manualMigrationOldCode.trim() || !manualMigrationCurrentCode.trim()} onClick={() => void migrateManualStoreSales()} className="h-10 rounded-xl bg-violet-600 px-5 text-xs font-black text-white hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-40">{storeCodeMigrationBusy === "manual-store-code-migration" ? "이관 중..." : "매출 이관 실행"}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       </main>
     </div>
   );
@@ -17585,7 +20405,6 @@ function UploadPage({
   managerConfigs: ManagerConfig[];
   setManagerConfigs: React.Dispatch<React.SetStateAction<ManagerConfig[]>>;
 }) {
-  const [holidayText, setHolidayText] = useState("");
   const [deleteDate, setDeleteDate] = useState(today());
 
   async function uploadSales(file: File | null) {
@@ -17597,9 +20416,9 @@ function UploadPage({
       const raw = norm(rawValue).replace(/\s+/g, "");
       if (!raw) return "";
       const existing = nextAliases.find((item) => norm(item.koreanName).replace(/\s+/g, "") === raw);
-      if (existing) return existing.initial.trim().toUpperCase();
-      if (/^[A-Za-z][A-Za-z0-9_-]*$/.test(raw)) return raw.toUpperCase();
-      const initial = uniqueManagerInitial(autoManagerInitial(raw), nextAliases);
+      if (existing) return normalizeManagerCode(existing.initial);
+      if (/^[A-Za-z][A-Za-z0-9_-]*$/.test(raw)) return normalizeManagerCode(raw);
+      const initial = normalizeManagerCode(uniqueManagerInitial(autoManagerInitial(raw), nextAliases));
       const alias = { koreanName: raw, initial };
       nextAliases.push(alias);
       newlyCreatedAliases.push(alias);
@@ -17619,8 +20438,15 @@ function UploadPage({
         );
         const storeName = norm(r["거래처명"] ?? r["매장명"]);
         const uploadedManager = resolveUploadedManager(r["담당자"] ?? r["판매담당자"] ?? r["영업담당자"]);
-        const uploadedChannel = norm(r["채널"] ?? r["매장/비매장"] ?? r["구분"]);
-        const uploadedStoreType: StoreType | undefined = uploadedChannel === "매장" || uploadedChannel === "비매장" ? uploadedChannel : undefined;
+        // ECOUNT 일별이익현황: 매장/비매장의 원본 기준은 채널2입니다.
+        // 과거월 재업로드에도 동일하게 적용하며, 월초관리 기준값으로 덮어쓰지 않습니다.
+        const uploadedTypeCandidates = [
+          r["채널2"], r["매장/비매장"], r["매장구분"], r["채널 2"],
+          r["storeType"], r["채널"], r["구분"],
+        ];
+        const uploadedStoreType: StoreType | undefined = uploadedTypeCandidates
+          .map((value) => norm(value).replace(/\s+/g, ""))
+          .find((value) => value === "매장" || value === "비매장");
         const itemCode = norm(r["품목 코드"] ?? r["품목코드"] ?? r["상품코드"]);
         const itemName = norm(r["품목명[규격]"] ?? r["품목명"] ?? r["상품명"]);
         const quantity = num(r["판매 수량"] ?? r["수량"]);
@@ -17700,6 +20526,17 @@ function UploadPage({
             r.quantity !== 0),
       );
 
+    // 매장/비매장이 없는 일별이익현황은 정확한 채널별 집계가 불가능합니다.
+    // 업로드 중단으로 기존 당월/전월/전년동월 및 거래처 기준정보를 보호합니다.
+    const unclassifiedRows = parsed.filter((row) => row.storeType !== "매장" && row.storeType !== "비매장");
+    if (unclassifiedRows.length) {
+      const examples = unclassifiedRows.slice(0, 5)
+        .map((row) => `${row.saleDate} / ${row.storeName || row.storeCode}`)
+        .join("\n");
+      alert(`업로드 중단: 일별이익현황의 매장/비매장(채널2) 값이 없는 행 ${unclassifiedRows.length.toLocaleString("ko-KR")}건이 있습니다.\n\n${examples}\n\n원본 파일의 채널2 열을 확인해 주세요. 기존 데이터는 변경하지 않았습니다.`);
+      return;
+    }
+
     if (newlyCreatedAliases.length > 0) {
       setManagerAliases(nextAliases);
       const existingConfigNames = new Set(managerConfigs.map((item) => item.name.trim().toUpperCase()));
@@ -17725,14 +20562,20 @@ function UploadPage({
       channel: Channel;
       storeType: StoreType;
       name: string;
+      allowMasterDetails: boolean;
     }>();
+    const uploadToday = todayInSeoul();
     parsed.forEach((row) => {
       if (!row.storeCode) return;
+      const previous = parsedStoreInfo.get(row.storeCode);
+      const allowMasterDetails = row.saleDate >= uploadToday;
       parsedStoreInfo.set(row.storeCode, {
-        manager: row.manager,
-        channel: row.channel || row.storeType,
-        storeType: row.storeType,
-        name: row.storeName,
+        manager: normalizeManagerCode(row.manager || previous?.manager),
+        channel: row.channel || row.storeType || previous?.channel || "",
+        storeType: row.storeType || previous?.storeType || "",
+        // 과거 파일은 담당자/채널 보강 전용이므로 거래처명 같은 기준정보는 바꾸지 않습니다.
+        name: allowMasterDetails ? row.storeName : previous?.name || "",
+        allowMasterDetails: allowMasterDetails || Boolean(previous?.allowMasterDetails),
       });
     });
     const storeByCode = new Map(stores.map((store) => [store.code, store]));
@@ -17745,19 +20588,20 @@ function UploadPage({
       if (existing) {
         storeByCode.set(code, {
           ...existing,
-          // 아래 4개 값은 일별이익현황을 기준 원본으로 사용합니다.
-          name: info.name || existing.name,
-          manager: info.manager || existing.manager,
+          // 과거 파일은 담당자/채널만 보강합니다. 오늘~미래 파일일 때만 거래처명도 최신값으로 반영합니다.
+          name: info.allowMasterDetails ? info.name || existing.name : existing.name,
+          manager: normalizeManagerCode(info.manager || existing.manager),
           channel: nextChannel,
           storeType: nextStoreType,
           // brand/status는 기존 관리자 설정을 그대로 보존합니다.
         });
-      } else {
+      } else if (info.allowMasterDetails) {
+        // 과거 재업로드만으로는 새로운 거래처 기준정보를 생성하지 않습니다.
         storeByCode.set(code, {
           code,
           name: info.name || code,
           channel: nextChannel,
-          manager: info.manager || "",
+          manager: normalizeManagerCode(info.manager),
           storeType: nextStoreType,
           brand: info.name || code,
           status: "거래중",
@@ -17779,23 +20623,47 @@ function UploadPage({
         const saleMonth = row.saleDate.slice(0, 7);
         rowsByMonth.set(saleMonth, [...(rowsByMonth.get(saleMonth) || []), row]);
       });
+      const seoulToday = todayInSeoul();
       for (const [saleMonth, monthRows] of Array.from(rowsByMonth.entries()).sort()) {
-        const uploadedDates = Array.from(new Set(monthRows.map((row) => row.saleDate))).sort();
-        const result = await salesActions.replaceUpload({
-          period: "current",
-          refMonth: saleMonth,
-          fileName: file.name,
-          uploadedDates,
-          rows: monthRows,
-        });
-        if (result.mode === "legacy") {
-          console.warn("Sales V3 SQL이 아직 적용되지 않아 기존 저장 방식을 사용했습니다.");
+        const pastRows = monthRows.filter((row) => row.saleDate < seoulToday);
+        const todayOrFutureRows = monthRows.filter((row) => row.saleDate >= seoulToday);
+
+        if (pastRows.length) {
+          const uploadedDates = Array.from(new Set(pastRows.map((row) => row.saleDate))).sort();
+          // 과거 날짜도 새로 업로드한 일별이익현황을 원본으로 사용합니다.
+          // 해당 날짜의 기존 행을 먼저 제거한 뒤 새 파일의 금액/수량/단가/이익/담당자/채널을 모두 다시 저장하므로
+          // 중복 누적 없이 과거 매출 정정값까지 그대로 반영됩니다.
+          const result = await salesActions.replaceUpload({
+            period: "current",
+            refMonth: saleMonth,
+            fileName: `${file.name} (과거 매출 전체값 업데이트)`,
+            uploadedDates,
+            rows: pastRows,
+          });
+          if (result.mode === "legacy") {
+            console.warn("Sales V3 SQL이 아직 적용되지 않아 기존 저장 방식을 사용했습니다.");
+          }
+        }
+
+        if (todayOrFutureRows.length) {
+          const uploadedDates = Array.from(new Set(todayOrFutureRows.map((row) => row.saleDate))).sort();
+          const result = await salesActions.replaceUpload({
+            period: "current",
+            refMonth: saleMonth,
+            fileName: file.name,
+            uploadedDates,
+            rows: todayOrFutureRows,
+          });
+          if (result.mode === "legacy") {
+            console.warn("Sales V3 SQL이 아직 적용되지 않아 기존 저장 방식을 사용했습니다.");
+          }
         }
       }
 
       const itemMasterMap = new Map(itemMasters.map((item) => [item.itemCode, item]));
       let addedItemCount = 0;
-      parsed.forEach((row) => {
+      // 품목 마스터 자동 추가 정책은 기존과 동일하게 오늘 이후 업로드분만 적용합니다.
+      parsed.filter((row) => row.saleDate >= seoulToday).forEach((row) => {
         if (!row.itemCode || itemMasterMap.has(row.itemCode)) return;
         itemMasterMap.set(row.itemCode, {
           itemCode: row.itemCode,
@@ -17816,19 +20684,23 @@ function UploadPage({
       return;
     }
 
-    const monthSummary = Array.from(
+    const dailySummary = Array.from(
       parsed.reduce((map, row) => {
-        const saleMonth = row.saleDate.slice(0, 7);
-        map.set(saleMonth, (map.get(saleMonth) || 0) + 1);
+        const current = map.get(row.saleDate) || { count: 0, salesAmount: 0 };
+        current.count += 1;
+        current.salesAmount += Number(row.salesAmount || 0);
+        map.set(row.saleDate, current);
         return map;
-      }, new Map<string, number>()),
+      }, new Map<string, { count: number; salesAmount: number }>()),
     )
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([saleMonth, count]) => `${saleMonth}: ${count.toLocaleString("ko-KR")}건`)
-      .join("\n");
-    alert(
-      `통합 매출 ${parsed.length.toLocaleString("ko-KR")}건을 날짜 기준으로 반영했습니다.\n${monthSummary}`,
-    );
+      .map(
+        ([saleDate, summary]) =>
+          `${saleDate}\n공급가액: ${Math.round(summary.salesAmount).toLocaleString("ko-KR")}원\n건수: ${summary.count.toLocaleString("ko-KR")}건`,
+      )
+      .join("\n\n");
+
+    alert(`업데이트 완료\n\n${dailySummary}`);
   }
 
   async function uploadInitialEst(file: File | null) {
@@ -18027,21 +20899,6 @@ function UploadPage({
     );
   }
 
-  function saveHolidays() {
-    const holidays: string[] = Array.from(
-      new Set<string>(
-        holidayText
-          .split(/\n|,|\s+/)
-          .map(dateText)
-          .filter((d): d is string => Boolean(d && d.startsWith(month))),
-      ),
-    ).sort();
-    setTimeConfigs([
-      ...timeConfigs.filter((c) => c.month !== month),
-      { month, holidays },
-    ]);
-    alert(`${month} TIME GONE 공휴일 ${holidays.length}건을 저장했습니다.`);
-  }
 
   async function deleteCurrentDate() {
     if (!confirm(`${deleteDate} 당월 매출 데이터를 삭제할까요?`)) return;
@@ -18122,21 +20979,7 @@ function UploadPage({
         </button>
       </div>
 
-      <div className="rounded-2xl border border-gray-300/70 bg-white/80 p-5 shadow-sm backdrop-blur">
-        <h2 className="mb-3 text-lg font-bold">TIME GONE 공휴일 설정</h2>
-        <textarea
-          value={holidayText}
-          onChange={(e) => setHolidayText(e.target.value)}
-          placeholder={`${month}-06\n${month}-15`}
-          className="h-28 w-full rounded-xl border px-3 py-2"
-        />
-        <button
-          onClick={saveHolidays}
-          className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-white"
-        >
-          공휴일 저장
-        </button>
-      </div>
+
     </div>
   );
 }
