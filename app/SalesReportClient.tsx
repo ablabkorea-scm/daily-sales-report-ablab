@@ -17,7 +17,7 @@ type ManagerConfig = {
 type StoreType = string;
 type PeriodType = "current" | "prevMonth" | "prevYear";
 type SalesView = "거래처별" | "브랜드별" | "담당자별" | "채널별";
-type MonthStartTab = "챌린지 관리" | "신규 거래처 EST" | "거래처 리스트" | "기준정보" | "업로드 관리" | "영업일 설정" | "이익금액 검증표" | "매출 정합성 검사";
+type MonthStartTab = "챌린지 관리" | "신규 거래처 EST" | "거래처 리스트" | "기준정보" | "업로드 관리" | "영업일 설정" | "데이터 검증";
 type DrillPeriod = "prevYear" | "prevMonth" | "current" | "currentFullMonth";
 type SalesStatusSortKey =
   | "label"
@@ -387,8 +387,7 @@ const MONTH_TABS: MonthStartTab[] = [
   "기준정보",
   "업로드 관리",
   "영업일 설정",
-  "이익금액 검증표",
-  "매출 정합성 검사",
+  "데이터 검증",
   "챌린지 관리",
 ];
 
@@ -17466,6 +17465,7 @@ function MonthStartManagement({
   onSendUpdateNotification: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<MonthStartTab>("기준정보");
+  const [validationTab, setValidationTab] = useState<"매출 정합성 검사" | "이익금액 검증표">("매출 정합성 검사");
   const [businessDayDirty, setBusinessDayDirty] = useState(false);
   const changeMonthTab = (next: MonthStartTab) => {
     if (next === tab) return;
@@ -17678,15 +17678,15 @@ function MonthStartManagement({
         </div>
       )}
 
-      {tab === "이익금액 검증표" && (
-        <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
-          <ProfitValidationPanel sales={sales} month={month} date={date} />
-        </div>
-      )}
-      {tab === "매출 정합성 검사" && (
-        <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
-          <SalesReconciliationPanel sales={sales} stores={stores} month={month} date={date} />
-        </div>
+      {tab === "데이터 검증" && (
+        <>
+          <div className="flex shrink-0 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-1.5">
+            {(["매출 정합성 검사", "이익금액 검증표"] as const).map(t => <button key={t} type="button" onClick={() => setValidationTab(t)} className={`rounded-lg px-4 py-2 text-xs font-bold ${validationTab === t ? "bg-blue-600 text-white" : "bg-white text-slate-700"}`}>{t}</button>)}
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto pb-24 pr-2">
+            {validationTab === "이익금액 검증표" ? <ProfitValidationPanel sales={sales} month={month} date={date} /> : <SalesReconciliationPanel sales={sales} stores={stores} month={month} date={date} />}
+          </div>
+        </>
       )}
     </div>
   );
@@ -18058,25 +18058,6 @@ function ItemMasterManagement({
     (item.active !== false && (!norm(item.category) || norm(item.category) === "미지정" ||
       !norm(item.supplier) || norm(item.supplier) === "미지정"));
 
-  useEffect(() => {
-    setDrafts((previous) => {
-      const next = { ...previous };
-      let changed = false;
-      rows.forEach((row) => {
-        if (!next[row.itemCode]) {
-          next[row.itemCode] = {
-            category: row.category || "",
-            supplier: row.supplier || "",
-            active: row.active !== false,
-            memo: row.memo || "",
-          };
-          changed = true;
-        }
-      });
-      return changed ? next : previous;
-    });
-  }, [rows]);
-
   const allVisibleSelected = rows.length > 0 && rows.every((row) => selectedCodes.has(row.itemCode));
 
   function toggleSelected(itemCode: string) {
@@ -18097,17 +18078,17 @@ function ItemMasterManagement({
     });
   }
 
-  function updateDraft(itemCode: string, field: "category" | "supplier" | "memo", value: string) {
-    setDrafts((previous) => ({
-      ...previous,
-      [itemCode]: {
-        category: previous[itemCode]?.category || "",
-        supplier: previous[itemCode]?.supplier || "",
-        active: previous[itemCode]?.active !== false,
-        memo: previous[itemCode]?.memo || "",
-        [field]: value,
-      },
-    }));
+  function baseDraft(row: ItemMasterRecord) {
+    return { category: row.category || "", supplier: row.supplier || "", active: row.active !== false, memo: row.memo || "" };
+  }
+  function updateDraft(itemCode: string, field: "category" | "supplier" | "memo" | "active", value: string | boolean) {
+    const row = rows.find(r => r.itemCode === itemCode);
+    if (!row) return;
+    const base = baseDraft(row);
+    const next = { ...(drafts[itemCode] || base), [field]: value };
+    const dirty = JSON.stringify(next) !== JSON.stringify(base);
+    setDrafts(previous => { const result = {...previous}; if (dirty) result[itemCode] = next; else delete result[itemCode]; return result; });
+    setSelectedCodes(previous => { const result = new Set(previous); if (dirty) result.add(itemCode); else result.delete(itemCode); return result; });
   }
 
   function applyBulkInput() {
@@ -18116,7 +18097,9 @@ function ItemMasterManagement({
     setDrafts((previous) => {
       const next = { ...previous };
       selectedCodes.forEach((code) => {
-        const current = next[code] || { category: "", supplier: "", active: true, memo: "" };
+        const row = rows.find(r => r.itemCode === code) || itemMasters.find(r => norm(r.itemCode) === code);
+        if (!row) return;
+        const current = next[code] || baseDraft(row);
         next[code] = {
           category: bulkCategory.trim() || current.category,
           supplier: bulkSupplier.trim() || current.supplier,
@@ -18135,7 +18118,8 @@ function ItemMasterManagement({
     setItemMasters((previous) => {
       const map = new Map(previous.map((item) => [item.itemCode, item]));
       selectedCodes.forEach((code) => {
-        const row = visibleMap.get(code) || map.get(code);
+        const sale = sales.find(r => (norm(r.itemCode) || norm(r.itemName)) === code);
+        const row = visibleMap.get(code) || map.get(code) || (sale ? { itemCode: code, itemName: sale.itemName || code, category: "", supplier: "", active: true, source: "sales" as const, firstSeenMonth: sale.saleDate?.slice(0, 7) || sale.refMonth || month } : undefined);
         if (!row) return;
         const draft = drafts[code] || { category: row.category || "", supplier: row.supplier || "", active: row.active !== false, memo: row.memo || "" };
         map.set(code, {
@@ -18153,7 +18137,21 @@ function ItemMasterManagement({
       });
       return Array.from(map.values());
     });
+    setDrafts(previous => { const next = {...previous}; selectedCodes.forEach(code => delete next[code]); return next; });
+    setSelectedCodes(new Set());
     alert(`선택한 ${selectedCodes.size.toLocaleString("ko-KR")}개 품목을 저장했습니다.`);
+  }
+
+  function downloadItemManagementExcel() {
+    const date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    exportExcel(rows.map(row => ({
+      "품목코드": String(row.itemCode),
+      "품목명": row.itemName,
+      "품목 카테고리": row.category || "",
+      "매입처": row.supplier || "",
+      "사용 상태": row.active === false ? "중단" : "사용 중",
+      "메모": row.memo || "",
+    })), `품목관리_${date}`);
   }
 
   function removeItemFromManagement(code: string) {
@@ -18181,8 +18179,9 @@ function ItemMasterManagement({
             <h2 className="text-sm font-extrabold text-slate-900">품목 기준정보</h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-700"><input type="checkbox" checked={includeStopped} onChange={(e)=>{setIncludeStopped(e.target.checked);setShowRemovedItems(false);setSelectedCodes(new Set());}}/>사용 중단 포함</label>
-            <button type="button" onClick={()=>{setShowRemovedItems(v=>!v);setSelectedCodes(new Set());}} className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold ${showRemovedItems?'border-orange-300 bg-orange-50 text-orange-700':'border-slate-300 bg-white text-slate-600'}`}>{showRemovedItems?'일반 목록 보기':'삭제 항목 보기'}</button>
+            <button type="button" onClick={downloadItemManagementExcel} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100" title="현재 검색 결과의 저장된 품목 정보 다운로드">엑셀 다운로드</button>
+            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-700"><input type="checkbox" checked={includeStopped} onChange={(e)=>{setIncludeStopped(e.target.checked);setShowRemovedItems(false);}}/>사용 중단 포함</label>
+            <button type="button" onClick={()=>{setShowRemovedItems(v=>!v);}} className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold ${showRemovedItems?'border-orange-300 bg-orange-50 text-orange-700':'border-slate-300 bg-white text-slate-600'}`}>{showRemovedItems?'일반 목록 보기':'삭제 항목 보기'}</button>
           <input
             value={search}
             onChange={(event) => setSearch(event.target.value)}
@@ -18218,7 +18217,7 @@ function ItemMasterManagement({
           </colgroup>
           <thead>
             <tr className="bg-slate-100 text-slate-700">
-              <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-2 py-2"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisibleSelection} aria-label="검색 결과 전체 선택" /></th>
+              <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-2 py-2"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisibleSelection} aria-label="검색 결과 전체 선택" className={`h-4 w-4 cursor-pointer accent-blue-600 ${selectedCodes.size > 0 && !allVisibleSelected ? "appearance-none rounded-sm border border-blue-600 bg-blue-600" : ""}`} /></th>
               <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-1 py-2">품목코드</th>
               <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-3 py-2">품목명</th>
               <th className="sticky top-0 z-20 border border-slate-300 bg-slate-100 px-2 py-2">품목 카테고리</th>
@@ -18238,7 +18237,7 @@ function ItemMasterManagement({
                   <td className="border border-slate-300 px-3 py-2 text-center font-semibold text-slate-900">{row.itemName}</td>
                   <td className="border border-slate-300 px-2 py-1.5"><input value={draft.category} onChange={(event) => updateDraft(row.itemCode, "category", event.target.value)} placeholder="미지정" className="h-8 w-full min-w-[78px] rounded-lg text-center border border-slate-300 bg-white px-2 text-xs font-semibold outline-none focus:border-blue-500" /></td>
                   <td className="border border-slate-300 px-2 py-1.5"><input value={draft.supplier} onChange={(event) => updateDraft(row.itemCode, "supplier", event.target.value)} placeholder="미지정" className="h-8 w-full min-w-0 rounded-lg text-center border border-slate-300 bg-white px-1 text-xs font-semibold outline-none focus:border-blue-500" /></td>
-                  <td className="border border-slate-300 px-2 py-1.5 text-center"><select value={draft.active ? "사용 중" : "중단"} onChange={event=>{const active=event.target.value==="사용 중";setDrafts(previous=>({...previous,[row.itemCode]:{...draft,active}}));}} className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 text-center text-xs font-bold"><option value="사용 중">사용 중</option><option value="중단">중단</option></select></td>
+                  <td className="border border-slate-300 px-2 py-1.5 text-center"><select value={draft.active ? "사용 중" : "중단"} onChange={event=>updateDraft(row.itemCode,"active",event.target.value==="사용 중")} className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 text-center text-xs font-bold"><option value="사용 중">사용 중</option><option value="중단">중단</option></select></td>
                   <td className="border border-slate-300 px-2 py-1.5 text-center">
                     <div className="flex items-center gap-1">
                       <input value={draft.memo} onChange={event=>updateDraft(row.itemCode,"memo",event.target.value)} placeholder="품목 메모 입력" aria-label={`${row.itemName} 품목 메모`} className="h-8 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 text-center text-xs outline-none focus:border-blue-500" />
