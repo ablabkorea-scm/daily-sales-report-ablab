@@ -5477,8 +5477,9 @@ export default function SalesReportClient() {
   const [salesChallengeModalOpen, setSalesChallengeModalOpen] = useState(false);
   const [challengeManage, setChallengeManage] = useState(false);
   const [nextChallengeOpen, setNextChallengeOpen] = useState(false);
-  const [nextChallenge, setNextChallenge] = useLocal<{name:string;start:string;end:string;goal:string;target:number;mode:string;channel:string;manager:string;item:string;reward:string;actual:number;description?:string;dormant?:string}|null>("ablab_next_challenge_v1", null, true);
+  const [nextChallenge, setNextChallenge] = useLocal<ChallengeRegistration|null>("ablab_next_challenge_v1", null, true);
   const [registerChallengeOpen,setRegisterChallengeOpen] = useState(false);
+  const [challengeChannels] = useLocal<string[]>("month-start-channel1-options-v1", CHANNELS, true);
 
   const [challengeRequested, setChallengeRequested] = useState(false);
   const [challengeArchive, setChallengeArchive] = useLocal<{ rows: SalesChallengeDetailRow[]; count: number; savedAt: string; completedAt?: string } | null>("ablab_challenge_archive_2026_v1", null, true);
@@ -7866,7 +7867,21 @@ export default function SalesReportClient() {
         {!isMobile && isAdmin && active === "월초관리" && (
           <MonthStartManagement
             onChallengeManage={(selected) => { setRegisterChallengeOpen(false); setChallengeManage(selected); setChallengeRequested(false); setSalesChallengeModalOpen(false); }}
-            challengePanel={registerChallengeOpen ? <div className="rounded-xl border bg-white p-5"><form className="w-full max-w-4xl" onSubmit={async e=>{e.preventDefault(); const data=new FormData(e.currentTarget); const str=(k:string)=>String(data.get(k)??"").trim(); const value={name:str("name"),start:str("start"),end:str("end"),goal:str("goal"),target:Number(str("target")),mode:"수동",channel:str("channel"),manager:str("manager"),item:str("item"),reward:str("reward"),actual:Number(str("actual")),description:str("description"),dormant:str("dormant")}; if(!value.name || value.start>value.end || value.target<=0 || value.actual<0){alert("입력 내용을 확인해 주세요.");return;} try{await saveSharedState("ablab_next_challenge_v1",value); const saved=await loadSharedState<typeof value>("ablab_next_challenge_v1"); if(!saved || JSON.stringify(saved)!==JSON.stringify(value))throw new Error("save");setNextChallenge(saved);setRegisterChallengeOpen(false);alert("저장되었습니다.");}catch{alert("저장하지 못했습니다.");}}}><h2 className="mb-4 text-lg font-black">신규 챌린지 등록 / 수정</h2><div className="grid grid-cols-2 gap-3 text-sm">{([{key:"name",label:"챌린지명",type:"text"},{key:"start",label:"시작일",type:"date"},{key:"end",label:"종료일",type:"date"},{key:"goal",label:"목표 유형",type:"text"},{key:"target",label:"목표 수치",type:"number"},{key:"actual",label:"현재 실적 (수동)",type:"number"},{key:"channel",label:"대상 채널",type:"text"},{key:"manager",label:"대상 담당자",type:"text"},{key:"item",label:"대상 품목",type:"text"},{key:"reward",label:"보상",type:"text"}] as const).map(f=><label key={f.key} className="flex flex-col gap-1">{f.label}<>{f.key==="goal" ? <select name="goal" defaultValue={nextChallenge?.goal??"신규 매장 수"} className="rounded border p-2">{["신규 매장 수","매출금액","이익금액","특정 품목 발주 매장 수","특정 품목 판매수량","특정 품목 매출금액","미발주 매장 재활성화","기타"].map(g=><option key={g}>{g}</option>)}</select> : <input name={f.key} type={f.type} defaultValue={nextChallenge?.[f.key] ?? (f.key==="actual"?0:"")} required={["name","start","end","goal","target","actual"].includes(f.key)} min={f.type==="number"?0:undefined} className="rounded border p-2"/>}</></label>)}</div><label className="mt-3 block text-sm">미발주 기준<select name="dormant" defaultValue={nextChallenge?.dormant??"3"} className="ml-2 rounded border p-2"><option value="1">1개월</option><option value="3">3개월</option><option value="6">6개월</option></select></label><label className="mt-3 block text-sm">챌린지 설명 및 특이사항<textarea name="description" defaultValue={nextChallenge?.description??""} className="block w-full rounded border p-2"/></label><p className="my-3 text-xs text-slate-500">현재 수동 실적 입력 방식만 지원합니다.</p><div className="flex justify-end gap-2"><button type="button" onClick={()=>setRegisterChallengeOpen(false)} className="rounded border px-4 py-2">목록으로 돌아가기</button><button type="submit" className="rounded bg-blue-700 px-4 py-2 text-white">저장</button></div></form></div> : challengeManage ? <div className="flex flex-col rounded-xl border bg-white">            <div className="flex items-center justify-between gap-4 border-b border-orange-200 bg-gradient-to-r from-orange-50 via-rose-50 to-amber-50 px-5 py-4">
+            challengePanel={registerChallengeOpen ? <ChallengeRegistrationForm
+              initial={nextChallenge}
+              channels={challengeChannels}
+              managers={managerConfigs}
+              items={itemMasters}
+              onCancel={() => setRegisterChallengeOpen(false)}
+              onSave={async (value) => {
+                await saveSharedState("ablab_next_challenge_v1", value);
+                const saved = await loadSharedState<typeof value>("ablab_next_challenge_v1");
+                if (!saved || JSON.stringify(saved) !== JSON.stringify(value)) throw new Error("save");
+                setNextChallenge(saved);
+                setRegisterChallengeOpen(false);
+                alert("저장되었습니다.");
+              }}
+            /> : challengeManage ? <div className="flex flex-col rounded-xl border bg-white">            <div className="flex items-center justify-between gap-4 border-b border-orange-200 bg-gradient-to-r from-orange-50 via-rose-50 to-amber-50 px-5 py-4">
               <div>
                 <div className="flex items-center gap-3">
                   <h2 className="text-lg font-black text-slate-900">{challengeManage ? "챌린지 관리" : "🏆 이전 챌린지 · Sales CHALLENGE"}</h2>
@@ -22195,4 +22210,37 @@ function Td({
       {children}
     </td>
   );
+}
+
+type ChallengeRegistration = {name:string;start:string;end:string;goal:string;target:number;mode:string;channel:string;manager:string;item:string;reward:string;actual:number;description?:string;dormant?:string; channels?:string[]; managers?:string[]; itemCodes?:string[]};
+
+const CHALLENGE_GOALS = ["신규 매장 수","매출금액","이익금액","특정 품목 발주 매장 수","특정 품목 판매수량","특정 품목 매출금액","미발주 매장 재활성화","기타"];
+function ChallengeRegistrationForm({initial, channels, managers, items, onCancel, onSave}: {
+  initial: ChallengeRegistration | null; channels: string[]; managers: ManagerConfig[]; items: ItemMasterRecord[];
+  onCancel: () => void; onSave: (value: ChallengeRegistration) => Promise<void>;
+}) {
+  const split = (value?: string) => (value || "").split(/[,;\n]/).map(v => v.trim()).filter(v => v && v !== "전체");
+  const [goal,setGoal] = useState(initial?.goal || CHALLENGE_GOALS[0]);
+  const [selectedChannels,setChannels] = useState<string[]>(initial?.channels ?? split(initial?.channel));
+  const [selectedManagers,setManagers] = useState<string[]>(initial?.managers ?? split(initial?.manager));
+  const [selectedItems,setItems] = useState<string[]>(initial?.itemCodes ?? split(initial?.item).map(v => items.find(i => norm(i.itemCode) === norm(v) || i.itemName === v)?.itemCode || v));
+  const [search,setSearch] = useState("");
+  const [saving,setSaving] = useState(false);
+  const needsItems = CHALLENGE_GOALS.slice(3,6).includes(goal);
+  const channelOptions = Array.from(new Set([...channels,...selectedChannels].filter(v => v && v !== "전체")));
+  const managerOptions = Array.from(new Set([...managers.filter(m => m.active).sort((a,b)=>a.order-b.order).map(m=>normalizeManagerCode(m.name)),...selectedManagers].filter(Boolean)));
+  const availableItems = items.filter(i=>i.active !== false && !i.hiddenFromManagement && i.itemCode).sort((a,b)=>a.itemCode.localeCompare(b.itemCode,"ko-KR",{numeric:true}));
+  const visibleItems = availableItems.filter(i=>`${i.itemCode} ${i.itemName}`.toLowerCase().includes(search.trim().toLowerCase()));
+  const toggle = (values:string[], value:string) => values.includes(value) ? values.filter(v=>v!==value) : [...values,value];
+  const choices = (options:string[], selected:string[], change:(v:string[])=>void) => <div className="flex flex-wrap gap-2"><button type="button" onClick={()=>change([])} className={`rounded border px-3 py-2 ${!selected.length?"bg-blue-700 text-white":"bg-white"}`}>전체</button>{options.map(v=><button type="button" key={v} onClick={()=>change(toggle(selected,v))} className={`rounded border px-3 py-2 ${selected.includes(v)?"bg-blue-700 text-white":"bg-white"}`}>{v}</button>)}</div>;
+  return <div className="rounded-xl border bg-white p-5"><form className="w-full max-w-4xl" onSubmit={async e=>{
+    e.preventDefault(); if(saving)return; const data=new FormData(e.currentTarget); const str=(k:string)=>String(data.get(k)??"").trim();
+    const value:ChallengeRegistration={name:str("name"),start:str("start"),end:str("end"),goal,target:Number(str("target")),mode:"수동",channel:selectedChannels.join(", ")||"전체",manager:selectedManagers.join(", ")||"전체",item:needsItems?selectedItems.join(", "):"",channels:selectedChannels,managers:selectedManagers,itemCodes:needsItems?selectedItems:[],reward:str("reward"),actual:Number(str("actual")),description:str("description"),dormant:str("dormant")};
+    if(!value.name || !value.start || !value.end || value.start>value.end || !Number.isFinite(value.target) || value.target<=0 || !Number.isFinite(value.actual) || value.actual<0 || (needsItems && !selectedItems.length)){alert("입력 내용을 확인해 주세요. 품목 챌린지는 대상 품목을 선택해야 합니다.");return;}
+    setSaving(true); try{await onSave(value);}catch{alert("저장하지 못했습니다.");}finally{setSaving(false);}
+  }}><h2 className="mb-4 text-lg font-black">신규 챌린지 등록 / 수정</h2><div className="grid grid-cols-2 gap-3 text-sm">
+  {([{key:"name",label:"챌린지명",type:"text"},{key:"start",label:"시작일",type:"date"},{key:"end",label:"종료일",type:"date"},{key:"goal",label:"목표 유형",type:"text"},{key:"target",label:"목표 수치",type:"number"},{key:"actual",label:"현재 실적 (수동)",type:"number"},{key:"reward",label:"보상",type:"text"}] as const).map(f=><label key={f.key} className="flex flex-col gap-1">{f.label}{f.key==="goal"?<select value={goal} onChange={e=>setGoal(e.target.value)} className="rounded border p-2">{CHALLENGE_GOALS.map(g=><option key={g}>{g}</option>)}</select>:<input name={f.key} type={f.type} defaultValue={initial?.[f.key]??(f.key==="actual"?0:"")} required={f.key!=="reward"} min={f.type==="number"?0:undefined} step={f.type==="number"?"any":undefined} className="rounded border p-2"/>}</label>)}
+  </div><div className="mt-4 space-y-3 text-sm"><div><div className="mb-1 font-semibold">대상 채널 · 설정 연동</div>{choices(channelOptions,selectedChannels,setChannels)}</div><div><div className="mb-1 font-semibold">대상 담당자 · 설정 연동</div>{choices(managerOptions,selectedManagers,setManagers)}</div>
+  {needsItems && <div><div className="mb-1 font-semibold">대상 품목 · 품목 관리 연동 ({selectedItems.length}개 선택)</div><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="품목코드 또는 품목명 검색" className="w-full rounded border p-2"/><div className="mt-2 max-h-56 overflow-y-auto rounded border p-2">{visibleItems.map(i=><label key={i.itemCode} className="flex items-center gap-2 border-b py-2"><input type="checkbox" checked={selectedItems.includes(i.itemCode)} onChange={()=>setItems(toggle(selectedItems,i.itemCode))}/><span>{i.itemCode} · {i.itemName}</span></label>)}{!visibleItems.length&&<p className="text-slate-500">선택 가능한 품목이 없습니다.</p>}</div><div className="mt-2 flex flex-wrap gap-2">{selectedItems.map(code=><button type="button" key={code} onClick={()=>setItems(toggle(selectedItems,code))} className="rounded border bg-blue-50 px-2 py-1">{items.find(i=>i.itemCode===code)?.itemName||code} ×</button>)}</div></div>}
+  </div>{goal===CHALLENGE_GOALS[6]&&<label className="mt-3 block text-sm">미발주 기준<select name="dormant" defaultValue={initial?.dormant??"3"} className="ml-2 rounded border p-2"><option value="1">1개월</option><option value="3">3개월</option><option value="6">6개월</option></select></label>}<label className="mt-3 block text-sm">챌린지 설명 및 특이사항<textarea name="description" defaultValue={initial?.description??""} className="block w-full rounded border p-2"/></label><p className="my-3 text-xs text-slate-500">현재 수동 실적 입력 방식만 지원합니다. 선택한 대상은 챌린지 설정에 저장됩니다.</p><div className="flex justify-end gap-2"><button type="button" disabled={saving} onClick={onCancel} className="rounded border px-4 py-2">목록으로 돌아가기</button><button type="submit" disabled={saving} className="rounded bg-blue-700 px-4 py-2 text-white">{saving?"저장 중...":"저장"}</button></div></form></div>;
 }
