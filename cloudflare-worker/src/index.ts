@@ -263,6 +263,78 @@ async function putSetting(request: Request, env: Env, key: string) {
   return json({ id: key, updated_at: updatedAt });
 }
 
+// EST safe patch: only changed (month, code) records are written.
+// The legacy app_settings JSON is retained to avoid a risky production migration.
+type EstPatchRow = {month: string; storeCode: string; storeName: string; amount: number};
+type EstPatchChange = {baseAmount: number; row: EstPatchRow; aliases?: string[]};
+const EST_SETTING_KEY = "ablab_ests_v14";
+const estIdentity = (month: string, code: string) => `${month}\u0000${code.replace(/[\s-]/g, "")}`;
+
+async function patchEsts(request: Request, env: Env) {
+  const body = await request.json<{ changes?: EstPatchChange[]; actor?: string }>();
+  const changes = body.changes;
+  if (!Array.isArray(changes) || !changes.length || changes.length > 2500) {
+    return json({error: "EST patch must have 1-2500 changes"}, 400);
+  }
+  const requested = new Set<string>();
+  for (const change of changes) {
+    const row = change?.row;
+    if (!row || !/^\d{4}-\d{2}$/.test(row.month) || !row.storeCode ||
+        !Number.isFinite(row.amount) || !Number.isFinite(change.baseAmount) ||
+        !Array.isArray(change.aliases ?? []) || (change.aliases?.length ?? 0) > 50) {
+      return json({error: "Invalid EST change"}, 400);
+    }
+    const id = estIdentity(row.month, row.storeCode);
+    if (requested.has(id)) return json({error: "Duplicate EST change", id}, 400);
+    requested.add(id);
+  }
+  // Optimistic concurrency in one SQLite atomic UPDATE. If another save won the
+  // race we re-read, preserving unrelated changes rather than replacing them.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const stored = await env.DB.prepare("SELECT data FROM app_settings WHERE key = ?")
+      .bind(EST_SETTING_KEY).first<{data: string}>();
+    if (!stored) return json({error: "EST base data missing; no writes performed"}, 503);
+    let current: EstPatchRow[];
+    try {
+      current = JSON.parse(stored.data);
+      if (!Array.isArray(current)) throw new Error("EST data is not an array");
+    } catch { return json({error: "Invalid stored EST data; no writes performed"}, 500); }
+    const conflicts: Array<{month: string; storeCode: string; serverAmount: number; myAmount: number}> = [];
+    const replacement = new Map<string, {row: EstPatchRow; keys: Set<string>}>();
+    const occupied = new Set<string>();
+    for (const change of changes) {
+      const row = change.row;
+      const codeKeys = new Set([row.storeCode, ...(change.aliases || [])]
+        .filter(Boolean).map((code) => estIdentity(row.month, code)));
+      for (const key of codeKeys) {
+        if (occupied.has(key)) return json({error: "Overlapping EST aliases"}, 400);
+        occupied.add(key);
+      }
+      const serverAmount = current.reduce((total, existing) =>
+        codeKeys.has(estIdentity(existing.month, existing.storeCode))
+          ? total + Number(existing.amount || 0) : total, 0);
+      // Idempotency: a repeated save that already reached D1 is a success.
+      if (serverAmount !== change.baseAmount && serverAmount !== row.amount) {
+        conflicts.push({month: row.month, storeCode: row.storeCode, serverAmount, myAmount: row.amount});
+      }
+      replacement.set(estIdentity(row.month, row.storeCode), {row, keys: codeKeys});
+    }
+    if (conflicts.length) return json({error: "EST_CONFLICT", conflicts, records: current}, 409);
+    const remove = new Set<string>();
+    for (const r of replacement.values()) for (const key of r.keys) remove.add(key);
+    const next = current.filter((row) => !remove.has(estIdentity(row.month, row.storeCode)));
+    for (const change of changes) next.push(change.row);
+    const updated = new Date().toISOString();
+    const result = await env.DB.prepare(
+      "UPDATE app_settings SET data = ?, updated_at = ? WHERE key = ? AND data = ?"
+    ).bind(JSON.stringify(next), updated, EST_SETTING_KEY, stored.data).run();
+    if ((result.meta?.changes ?? 0) === 1) {
+      return json({ok: true, records: next, updated_at: updated, changed: changes.length});
+    }
+  }
+  return json({error: "EST_BUSY", detail: "Concurrent saves; please retry"}, 409);
+}
+
 async function getSales(url: URL, env: Env, ctx: ExecutionContext) {
   const baseMonth = url.searchParams.get("baseMonth") || "";
   if (!/^\d{4}-\d{2}$/.test(baseMonth)) return json({ error: "Invalid baseMonth" }, 400);
@@ -398,11 +470,51 @@ async function getPriorYearStoreHistory(url: URL, env: Env) {
   return cachedStoreHistoryResponse(body, "D1", baseMonth);
 }
 
+// Verify a newly written batch in D1 before making it visible or replacing older rows.
+async function verifyIncomingSalesBatch(env: Env, batchId: string, rows: SalesRow[]) {
+  const expectedCount = rows.length;
+  const expectedSales = rows.reduce((sum, row) => sum + Number(row.salesAmount || 0), 0);
+  const expectedCost = rows.reduce((sum, row) => sum + Number(row.costAmount || 0), 0);
+  const expectedProfit = rows.reduce((sum, row) => sum + Number(row.profitAmount || 0), 0);
+  const result = await env.DB.prepare(
+    `SELECT COUNT(*) AS row_count, COALESCE(SUM(sales_amount), 0) AS sales_amount,
+            COALESCE(SUM(purchase_amount), 0) AS cost_amount,
+            COALESCE(SUM(profit_amount), 0) AS profit_amount
+       FROM sales_records WHERE batch_id = ?`
+  ).bind(batchId).first<{row_count: number; sales_amount: number; cost_amount: number; profit_amount: number}>();
+  if (!result) throw new Error("D1 upload verification returned no result");
+  const close = (actual: number, expected: number) =>
+    Math.abs(actual - expected) <= Math.max(0.02, Math.abs(expected) * 1e-10);
+  if (Number(result.row_count) !== expectedCount ||
+      !close(Number(result.sales_amount), expectedSales) ||
+      !close(Number(result.cost_amount), expectedCost) ||
+      !close(Number(result.profit_amount), expectedProfit)) {
+    throw new Error(`D1 upload verification mismatch: expected ${expectedCount} rows / ${expectedSales} sales; actual ${result.row_count} rows / ${result.sales_amount} sales`);
+  }
+  return { rowCount: expectedCount, salesAmount: expectedSales, costAmount: expectedCost, profitAmount: expectedProfit };
+}
+
 async function replaceSales(request: Request, env: Env, ctx: ExecutionContext) {
   await ensureExactUnitPriceColumns(env);
   const payload = await request.json<ReplacePayload>();
   if (!payload || !["current", "prevMonth", "prevYear"].includes(payload.period) || !/^\d{4}-\d{2}$/.test(payload.refMonth) || !Array.isArray(payload.rows)) {
     return json({ error: "Invalid upload payload" }, 400);
+  }
+
+  // Never let a malformed or truncated file erase a previously saved sales date.
+  if (!payload.rows.length) return json({error: "EMPTY_UPLOAD", detail: "No rows to save; existing sales were not changed"}, 400);
+  if (payload.rows.some((row) =>
+    !/^\d{4}-\d{2}-\d{2}$/.test(row.saleDate || "") ||
+    !Number.isFinite(Date.parse(`${row.saleDate}T00:00:00Z`)) ||
+    !row.storeCode || [row.salesAmount, row.costAmount, row.profitAmount, row.quantity].some((n) => !Number.isFinite(Number(n)))
+  )) return json({error: "INVALID_UPLOAD_ROWS", detail: "Invalid date, customer code or amount; existing data was not changed"}, 400);
+  if (payload.period === "current") {
+    const actualDates = new Set(payload.rows.map((row) => row.saleDate));
+    const requestedDates = new Set(payload.uploadedDates || []);
+    if (!actualDates.size || actualDates.size !== requestedDates.size ||
+      [...actualDates].some((date) => date.slice(0, 7) !== payload.refMonth || !requestedDates.has(date))) {
+      return json({error: "UPLOAD_DATES_MISMATCH", detail: "Uploaded dates must exactly match rows and base month; existing data was not changed"}, 400);
+    }
   }
 
   const newBatchId = batchId();
@@ -440,6 +552,8 @@ async function replaceSales(request: Request, env: Env, ctx: ExecutionContext) {
       if (statements.length) await env.DB.batch(statements);
     }
 
+    // This check happens BEFORE old records are deleted/replaced.
+    const verified = await verifyIncomingSalesBatch(env, newBatchId, payload.rows);
     const completedAt = new Date().toISOString();
     const finalStatements: D1PreparedStatement[] = [
       env.DB.prepare("UPDATE sales_upload_batches SET status = 'success', completed_at = ? WHERE id = ?").bind(completedAt, newBatchId),
@@ -468,15 +582,71 @@ async function replaceSales(request: Request, env: Env, ctx: ExecutionContext) {
       }
     }
     await env.DB.batch(finalStatements);
-    const cacheInvalidation = await invalidateSalesCaches(env, ctx, payload.refMonth);
-    const historyCacheInvalidation = payload.period === "current"
-      ? await invalidateStoreHistoryCaches(env, ctx, payload.refMonth)
-      : { r2: true, edge: true, affected: [] as string[] };
+    // Check the visible, successful records after replacement. In the current
+    // period only the uploaded dates may change; other dates must be preserved.
+    const verificationDates = Array.from(new Set(payload.rows.map((row) => row.saleDate)));
+    const matchDates = verificationDates.map(() => "?").join(",");
+    let visibleVerification: {row_count: number; sales_amount: number; cost_amount: number; profit_amount: number} | null = null;
+    let verificationError = "";
+    try {
+      visibleVerification = await env.DB.prepare(
+        `SELECT COUNT(*) AS row_count, COALESCE(SUM(r.sales_amount),0) AS sales_amount,
+                COALESCE(SUM(r.purchase_amount),0) AS cost_amount,
+                COALESCE(SUM(r.profit_amount),0) AS profit_amount
+           FROM sales_records r
+           JOIN sales_upload_batches b ON b.id = r.batch_id
+          WHERE r.base_month = ? AND r.period_type = ? AND b.status = 'success'
+            ${payload.period === "current" ? `AND r.sales_date IN (${matchDates})` : ""}`
+      ).bind(payload.refMonth, payload.period,
+        ...(payload.period === "current" ? verificationDates : [])).first<{
+        row_count: number; sales_amount: number; cost_amount: number; profit_amount: number
+      }>();
+      const matches = (actual: number, expected: number) =>
+        Math.abs(actual - expected) <= Math.max(0.02, Math.abs(expected) * 1e-10);
+      if (!visibleVerification || Number(visibleVerification.row_count) !== verified.rowCount ||
+        !matches(Number(visibleVerification.sales_amount), verified.salesAmount) ||
+        !matches(Number(visibleVerification.cost_amount), verified.costAmount) ||
+        !matches(Number(visibleVerification.profit_amount), verified.profitAmount)) {
+        verificationError = "D1_ACTIVE_RECORD_MISMATCH";
+      }
+    } catch (error) {
+      verificationError = `D1_ACTIVE_VERIFICATION_FAILED: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    // The transaction has now committed. Cache maintenance must not turn a
+    // successful write into a misleading "upload failed" response.
+    let cacheInvalidation = {r2: false, edge: false};
+    let historyCacheInvalidation: {r2: boolean; edge: boolean; affected: string[]} =
+      {r2: true, edge: true, affected: []};
+    const warnings: string[] = [];
+    if (verificationError) warnings.push("D1 저장 이후 실제 조회 대상의 건수/금액 검증에 실패했습니다. 운영 데이터를 확인하세요.");
+    try {
+      cacheInvalidation = await invalidateSalesCaches(env, ctx, payload.refMonth);
+    } catch (error) {
+      warnings.push("매출 캐시 갱신 실패: 재조회 시 이전 값이 표시될 수 있습니다.");
+      console.error("Sales cache invalidation after committed upload failed", error);
+    }
+    if (payload.period === "current") {
+      try {
+        historyCacheInvalidation = await invalidateStoreHistoryCaches(env, ctx, payload.refMonth);
+      } catch (error) {
+        warnings.push("거래처 이력 캐시 갱신 실패: 이력 정보가 늦게 반영될 수 있습니다.");
+        console.error("Store history cache invalidation after committed upload failed", error);
+      }
+    }
+    if (!cacheInvalidation.r2 || !cacheInvalidation.edge) {
+      warnings.push("매출 캐시가 일부 남아 있을 수 있습니다. 재조회 결과를 확인하세요.");
+    }
     return json({
-      ok: true,
+      ok: !verificationError,
+      verified: !verificationError,
+      committed: true,
+      verificationError: verificationError || undefined,
+      verification: verified,
+      visibleVerification,
       batchId: newBatchId,
       rowCount: payload.rows.length,
       completedAt,
+      warnings,
       cacheInvalidated: cacheInvalidation.r2 && cacheInvalidation.edge,
       r2CacheInvalidated: cacheInvalidation.r2,
       edgeCacheInvalidated: cacheInvalidation.edge,
@@ -715,20 +885,155 @@ async function sendUpdatePush(request: Request, env: Env) {
   });
 }
 
+// Administrator membership in separate D1 tables (never in shared sales settings).
+const ADMIN_BOOTSTRAP = ["sjyu@ablabkorea.com", "scm@ablabkorea.com"];
+const normalizeAdminEmail = (value: unknown): string => typeof value === "string" ? value.trim().toLowerCase() : "";
+async function ensureAdminTables(env: Env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ablab_admin_users (
+    email TEXT PRIMARY KEY, created_at TEXT NOT NULL, created_by TEXT NOT NULL
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ablab_admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, action TEXT NOT NULL,
+    actor TEXT NOT NULL, created_at TEXT NOT NULL
+  )`).run();
+  // Initial bootstrap only. Once a row exists, additions/removals are persistent.
+  const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM ablab_admin_users").first<{n:number}>();
+  const history = await env.DB.prepare("SELECT COUNT(*) AS n FROM ablab_admin_audit").first<{n:number}>();
+  if (Number(count?.n || 0) === 0 && Number(history?.n || 0) === 0) {
+    const now = new Date().toISOString();
+    for (const email of ADMIN_BOOTSTRAP) {
+      await env.DB.prepare("INSERT OR IGNORE INTO ablab_admin_users (email, created_at, created_by) VALUES (?,?,?)")
+        .bind(email,now,"bootstrap").run();
+    }
+  }
+}
+async function adminUserRequest(request: Request, env: Env, path: string, url: URL): Promise<Response> {
+  await ensureAdminTables(env);
+  if (path === "/admin-users/check" && request.method === "GET") {
+    const email = normalizeAdminEmail(url.searchParams.get("email"));
+    if (!email) return json({isAdmin:false});
+    const row = await env.DB.prepare("SELECT email FROM ablab_admin_users WHERE email=?").bind(email).first();
+    return json({isAdmin:!!row});
+  }
+  const actor = normalizeAdminEmail(request.headers.get("X-ABL-Authenticated-Actor"));
+  if (!actor) return json({error:"Verified Microsoft identity required"},403);
+  const auth = await env.DB.prepare("SELECT email FROM ablab_admin_users WHERE email=?").bind(actor).first();
+  if (!auth) return json({error:"Administrator required"},403);
+  if (request.method === "GET") {
+    const users = await env.DB.prepare("SELECT email,created_at,created_by FROM ablab_admin_users ORDER BY email").all();
+    const audit = await env.DB.prepare("SELECT email,action,actor,created_at FROM ablab_admin_audit ORDER BY id DESC LIMIT 50").all();
+    return json({users:users.results || [],audit:audit.results || []});
+  }
+  if (request.method !== "POST") return json({error:"Method not allowed"},405);
+  const body = await request.json<{email?:string;action?:string}>();
+  const email = normalizeAdminEmail(body.email);
+  if (!/^[a-z0-9._%+-]+@ablabkorea\.com$/.test(email) || email.length > 254) return json({error:"Only company Microsoft emails are allowed"},400);
+  if (body.action !== "add" && body.action !== "remove") return json({error:"Invalid action"},400);
+  if (body.action === "remove") {
+  }
+  const now = new Date().toISOString();
+  if (body.action === "add") {
+    const result = await env.DB.prepare("INSERT OR IGNORE INTO ablab_admin_users(email,created_at,created_by) VALUES(?,?,?)")
+      .bind(email,now,actor).run();
+    if (!result.meta?.changes) return json({ok:true,changed:false});
+  } else {
+    // SQLite checks the last-admin invariant atomically with DELETE.
+    const result = await env.DB.prepare("DELETE FROM ablab_admin_users WHERE email=? AND (SELECT COUNT(*) FROM ablab_admin_users)>1").bind(email).run();
+    if (!result.meta?.changes) {
+      const stillAdmin = await env.DB.prepare("SELECT 1 AS ok FROM ablab_admin_users WHERE email=?").bind(email).first();
+      if (stillAdmin) return json({error:"Last administrator cannot be removed"},409);
+      return json({ok:true,changed:false});
+    }
+  }
+  await env.DB.prepare("INSERT INTO ablab_admin_audit(email,action,actor,created_at) VALUES(?,?,?,?)")
+    .bind(email,body.action,actor,now).run();
+  return json({ok:true,changed:true});
+}
+
+
+// Monthly EST notes are separate from amount/lock records. All writes use a
+// per-record revision, so one coworker cannot overwrite another's changes.
+async function ensureEstNoteTables(env: Env) {
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS ablab_est_notes (
+      month TEXT NOT NULL, store_code TEXT NOT NULL, content TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1, updated_by TEXT NOT NULL,
+      updated_at TEXT NOT NULL, PRIMARY KEY(month,store_code))`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS ablab_est_note_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT NOT NULL,
+      store_code TEXT NOT NULL, old_content TEXT NOT NULL,
+      new_content TEXT NOT NULL, actor TEXT NOT NULL, changed_at TEXT NOT NULL)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_ablab_est_note_history_lookup
+      ON ablab_est_note_history(month,store_code,id)`),
+  ]);
+}
+type EstNoteRow = {month:string;store_code:string;content:string;revision:number;updated_by:string;updated_at:string};
+async function estNoteRequest(request: Request, env: Env, url: URL): Promise<Response> {
+  const actor = (request.headers.get('X-ABL-Authenticated-Actor') || '').trim().toLowerCase();
+  if (!/^[a-z0-9._%+-]+@ablabkorea\.com$/.test(actor)) return json({error:'Verified company login required'},403);
+  await ensureEstNoteTables(env);
+  if (request.method === 'GET') {
+    const month = url.searchParams.get('month') || '';
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return json({error:'Invalid month'},400);
+    const rows = await env.DB.prepare('SELECT month,store_code,content,revision,updated_by,updated_at FROM ablab_est_notes WHERE month=?').bind(month).all();
+    return json({notes:rows.results || []});
+  }
+  if (request.method !== 'PUT') return json({error:'Method not allowed'},405);
+  let input: {month?:unknown;storeCode?:unknown;content?:unknown;revision?:unknown};
+  try { input = await request.json(); } catch { return json({error:'Invalid JSON'},400); }
+  const month = String(input.month || '');
+  const storeCode = String(input.storeCode || '').trim();
+  const content = String(input.content ?? '').trim();
+  const expectedRevision = Number(input.revision);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !storeCode || storeCode.length > 100 ||
+      typeof input.content !== 'string' || content.length > 3000 ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+    return json({error:'Invalid note data'},400);
+  const current = await env.DB.prepare('SELECT month,store_code,content,revision,updated_by,updated_at FROM ablab_est_notes WHERE month=? AND store_code=?')
+    .bind(month,storeCode).first<EstNoteRow>();
+  if ((current?.revision || 0) !== expectedRevision)
+    return json({error:'NOTE_CONFLICT',current:current || null},409);
+  const now = new Date().toISOString();
+  if (!current) {
+    // Revision zero must only insert, never replace a coworker's concurrent insert.
+    const inserted = await env.DB.prepare('INSERT OR IGNORE INTO ablab_est_notes(month,store_code,content,revision,updated_by,updated_at) VALUES(?,?,?,1,?,?)')
+      .bind(month,storeCode,content,actor,now).run();
+    if (!inserted.meta?.changes) return json({error:'NOTE_CONFLICT'},409);
+  } else {
+    const updated = await env.DB.prepare('UPDATE ablab_est_notes SET content=?,revision=revision+1,updated_by=?,updated_at=? WHERE month=? AND store_code=? AND revision=?')
+      .bind(content,actor,now,month,storeCode,expectedRevision).run();
+    if (!updated.meta?.changes) return json({error:'NOTE_CONFLICT'},409);
+  }
+  await env.DB.prepare('INSERT INTO ablab_est_note_history(month,store_code,old_content,new_content,actor,changed_at) VALUES(?,?,?,?,?,?)')
+    .bind(month,storeCode,current?.content || '',content,actor,now).run();
+  const saved = await env.DB.prepare('SELECT month,store_code,content,revision,updated_by,updated_at FROM ablab_est_notes WHERE month=? AND store_code=?')
+    .bind(month,storeCode).first<EstNoteRow>();
+  return json({note:saved});
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     try {
+      if (path === "/est-notes") return estNoteRequest(request, env, url);
+      if (path === "/admin-users" || path === "/admin-users/check") {
+        return adminUserRequest(request, env, path, url);
+      }
       if (request.method === "GET" && path === "/health") {
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
         return json({ ok: true, database: "ablab-sales-db", result: row });
       }
+      if (request.method === "POST" && path === "/ests/patch") return patchEsts(request, env);
       if (path.startsWith("/settings/")) {
         const key = decodeURIComponent(path.slice("/settings/".length));
         if (!key) return json({ error: "Missing key" }, 400);
         if (request.method === "GET") return getSetting(env, key);
+        // Prevent legacy whole-list writers from silently overwriting newer EST edits.
+        if (request.method === "PUT" && key === EST_SETTING_KEY) {
+          return json({error: "EST_SAFE_PATCH_REQUIRED"}, 409);
+        }
         if (request.method === "PUT") return putSetting(request, env, key);
       }
       if (request.method === "GET" && path === "/sales") return getSales(url, env, ctx);

@@ -30,6 +30,11 @@ async function proxy(
   }
 
   const { path } = await context.params;
+  // Admin membership must only be reachable through /api/admin-users after
+  // verified Microsoft Access JWT, never through the generic API proxy.
+  if (path[0] === "admin-users") {
+    return NextResponse.json({ error: "Forbidden" }, {status:403});
+  }
 
   const target = new URL(
     `https://ablab-sales-api.internal/${path.map(encodeURIComponent).join("/")}`,

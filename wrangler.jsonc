@@ -23,5 +23,8 @@
     "service": "ablab-sales-api",
     "remote": true
   }
-]
+],  "vars": {
+    "CF_ACCESS_TEAM_DOMAIN": "https://wandering-mountain-4f14.cloudflareaccess.com",
+    "CF_ACCESS_AUD": "de87f6000072c6c79e0651a8d7a0002fd4ef1ae40bb8ef8afea947c1a04ce98c"
+  }
 }
